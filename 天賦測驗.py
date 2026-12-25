@@ -278,7 +278,7 @@ def sync_local_records_to_gsheet() -> tuple[int, str]:
         missing_rows: list[list[str]] = []
         for r in local_recs:
             if _record_dedup_key(r) not in cloud_keys:
-                missing_rows.append([str(r.get(col, "") or "") for col in CSV_HEADER])
+                missing_rows.append([r.get(col, "") or "" for col in CSV_HEADER])
         if missing_rows:
             ws.append_rows(missing_rows, value_input_option=ValueInputOption.user_entered)
             _fetch_gsheet_records_cached.clear()
@@ -296,12 +296,15 @@ def records_to_csv_bytes(records: list[dict[str, str]]) -> bytes:
     return buf.getvalue().encode("utf-8-sig")
 
 
-def delete_record(rec: dict[str, str]) -> tuple[bool, str]:
-    """同時從 Google 試算表與本機 results_log.csv 刪除指定紀錄"""
-    target_key = _record_dedup_key(rec)
+def delete_records(recs: list[dict[str, str]]) -> tuple[int, str]:
+    """批次從 Google 試算表與本機 results_log.csv 刪除多筆紀錄（單次 batch_update 防 API 限流）"""
+    target_keys = {_record_dedup_key(r) for r in recs}
+    if not target_keys:
+        return 0, ""
     errors: list[str] = []
+    deleted_cnt = 0
 
-    # 1. 從 Google 試算表刪除（由下往上刪避免列號位移）
+    # 1. 從 Google 試算表批次刪除（由下往上送出 deleteDimension，避免列號位移）
     ws, gs_err = _open_gsheet_worksheet()
     if gs_err:
         errors.append(gs_err)
@@ -310,18 +313,32 @@ def delete_record(rec: dict[str, str]) -> tuple[bool, str]:
             all_vals = ws.get_all_values()
             if len(all_vals) >= 2:
                 hdr = [c.strip() for c in all_vals[0]]
-                rows_to_delete: list[int] = []
-                for idx, raw_r in enumerate(all_vals[1:], start=2):
+                row_indices_0: list[int] = []
+                for idx0, raw_r in enumerate(all_vals[1:], start=1):
                     row_dict = {hdr[i]: (raw_r[i] if i < len(raw_r) else "") for i in range(len(hdr)) if hdr[i]}
-                    if _record_dedup_key(row_dict) == target_key:
-                        rows_to_delete.append(idx)
-                for row_num in reversed(rows_to_delete):
-                    ws.delete_rows(row_num)
+                    if _record_dedup_key(row_dict) in target_keys:
+                        row_indices_0.append(idx0)
+                if row_indices_0:
+                    requests = [
+                        {
+                            "deleteDimension": {
+                                "range": {
+                                    "sheetId": ws.id,
+                                    "dimension": "ROWS",
+                                    "startIndex": r0,
+                                    "endIndex": r0 + 1,
+                                }
+                            }
+                        }
+                        for r0 in sorted(row_indices_0, reverse=True)
+                    ]
+                    ws.spreadsheet.batch_update({"requests": requests})
+                    deleted_cnt = max(deleted_cnt, len(row_indices_0))
                 _fetch_gsheet_records_cached.clear()
         except Exception as e:
             errors.append(f"雲端刪除失敗：{e}")
 
-    # 2. 從本機 CSV 刪除
+    # 2. 從本機 CSV 批次刪除
     file_path = "results_log.csv"
     if os.path.isfile(file_path):
         try:
@@ -330,20 +347,31 @@ def delete_record(rec: dict[str, str]) -> tuple[bool, str]:
             if all_csv_rows:
                 hdr = [c.strip() for c in all_csv_rows[0]]
                 kept_rows: list[list[str]] = [all_csv_rows[0]]
+                local_removed = 0
                 for raw_r in all_csv_rows[1:]:
                     if not any(c.strip() for c in raw_r):
                         continue
                     row_dict = {hdr[i]: (raw_r[i] if i < len(raw_r) else "") for i in range(len(hdr)) if hdr[i]}
-                    if _record_dedup_key(row_dict) != target_key:
+                    if _record_dedup_key(row_dict) in target_keys:
+                        local_removed += 1
+                    else:
                         kept_rows.append(raw_r)
-                with open(file_path, "w", encoding="utf-8-sig", newline="") as f:
-                    csv.writer(f).writerows(kept_rows)
+                if local_removed > 0:
+                    with open(file_path, "w", encoding="utf-8-sig", newline="") as f:
+                        csv.writer(f).writerows(kept_rows)
+                    deleted_cnt = max(deleted_cnt, local_removed)
         except Exception as e:
             errors.append(f"本機刪除失敗：{e}")
 
     if errors:
-        return False, "；".join(errors)
-    return True, ""
+        return deleted_cnt, "；".join(errors)
+    return deleted_cnt, ""
+
+
+def delete_record(rec: dict[str, str]) -> tuple[bool, str]:
+    """同時從 Google 試算表與本機 results_log.csv 刪除指定紀錄"""
+    _, err = delete_records([rec])
+    return (not err), err
 
 
 def load_all_records() -> list[dict[str, str]]:
@@ -1534,6 +1562,32 @@ def _fmt_duration(sec):
 
 def render_admin_dashboard():
     """開發者後台：瀏覽所有受測者逐題作答、下載完整 4 頁 PDF、題庫健檢"""
+    st.markdown(
+        """
+        <style>
+        .block-container {
+            max-width: 1180px !important;
+            padding-top: 2rem !important;
+            padding-bottom: 3rem !important;
+        }
+        [data-testid="stMetric"] {
+            background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
+            border: 1px solid #334155;
+            border-radius: 12px;
+            padding: 14px 18px;
+        }
+        [data-testid="stMetricLabel"] {
+            color: #94a3b8 !important;
+            font-size: 0.9rem !important;
+        }
+        [data-testid="stMetricValue"] {
+            color: #f8fafc !important;
+            font-size: 1.65rem !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
     hdr_col1, hdr_col2 = st.columns([4, 1])
     with hdr_col1:
         st.title("🛠️ 開發者後台")
@@ -1612,41 +1666,147 @@ def render_admin_dashboard():
     opp_map = {"D": "T", "T": "D", "B": "S", "S": "B"}
 
     with tab_records:
+        rev_records = list(reversed(records))
+
+        def _fmt_consistency_badge(raw_c: str) -> str:
+            c = (raw_c or "").strip()
+            if c.startswith("高"):
+                return "🟢 高"
+            if c.startswith("中"):
+                return f"🟡 {c}"
+            if c:
+                return f"🔴 {c}"
+            return "—"
+
+        def _fmt_row_dur(raw_d: str) -> str:
+            try:
+                v = float((raw_d or "").strip())
+                return _fmt_duration(v) if v > 0 else "—"
+            except ValueError:
+                return "—"
+
+        # 搜尋與篩選列
+        f_col1, f_col2, f_col3 = st.columns([2.2, 1.4, 1.2])
+        with f_col1:
+            kw = st.text_input("🔍 搜尋姓名、Email 或天賦角色", placeholder="輸入關鍵字篩選...", key="adm_search").strip().lower()
+        with f_col2:
+            c_filter = st.selectbox(
+                "一致性篩選",
+                ["全部", "🟢 僅高可信", "🟡 僅輕微矛盾", "🔴 僅低可信/異常"],
+                key="adm_c_filter",
+            )
+        with f_col3:
+            st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+            st.download_button(
+                label="📥 匯出 CSV",
+                data=records_to_csv_bytes(records),
+                file_name=f"results_log_{datetime.now().strftime('%Y%m%d')}.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+
+        filtered_records = []
+        for r in rev_records:
+            c_txt = (r.get("Consistency") or "").strip()
+            if c_filter == "🟢 僅高可信" and not c_txt.startswith("高"):
+                continue
+            if c_filter == "🟡 僅輕微矛盾" and not c_txt.startswith("中"):
+                continue
+            if c_filter == "🔴 僅低可信/異常" and (c_txt.startswith("高") or c_txt.startswith("中")):
+                continue
+            if kw:
+                hay = f"{r.get('Name', '')} {r.get('Email', '')} {r.get('FinalProfile', '')} {r.get('RecordID', '')}".lower()
+                if kw not in hay:
+                    continue
+            filtered_records.append(r)
+
+        st.caption(f"顯示 {len(filtered_records)} / {len(rev_records)} 筆紀錄（最新排最前）")
+
         summary_rows = [
             {
                 "時間": r.get("Timestamp", ""),
-                "姓名": r.get("Name", ""),
-                "Email": r.get("Email", ""),
+                "姓名": r.get("Name", "") or "受測者",
+                "Email": r.get("Email", "") or "—",
                 "天賦角色": r.get("FinalProfile", ""),
-                "D%": r.get("Dynamo%", ""),
-                "B%": r.get("Blaze%", ""),
-                "T%": r.get("Tempo%", ""),
-                "S%": r.get("Steel%", ""),
-                "耗時(秒)": r.get("DurationSec", ""),
-                "一致性": r.get("Consistency", ""),
-                "RecordID": r.get("RecordID", ""),
+                "發電機": f"{r.get('Dynamo%', '')}%" if r.get("Dynamo%") else "—",
+                "火焰": f"{r.get('Blaze%', '')}%" if r.get("Blaze%") else "—",
+                "節奏": f"{r.get('Tempo%', '')}%" if r.get("Tempo%") else "—",
+                "鋼鐵": f"{r.get('Steel%', '')}%" if r.get("Steel%") else "—",
+                "作答耗時": _fmt_row_dur(r.get("DurationSec", "")),
+                "一致性": _fmt_consistency_badge(r.get("Consistency", "")),
+                "ID": r.get("RecordID", "") or "—",
             }
-            for r in reversed(records)
+            for r in filtered_records
         ]
         st.dataframe(summary_rows, use_container_width=True, hide_index=True)
 
-        st.download_button(
-            label="📥 下載完整測驗紀錄 CSV（合併雲端＋本機）",
-            data=records_to_csv_bytes(records),
-            file_name=f"results_log_{datetime.now().strftime('%Y%m%d')}.csv",
-            mime="text/csv",
-        )
+        with st.expander("🗑️ 批次刪除測試紀錄（可多選或一鍵選取測試資料）"):
+            batch_labels = [
+                f"{i + 1}. {r.get('Timestamp', '')}｜{r.get('Name', '') or '受測者'} — {r.get('FinalProfile', '')} ({r.get('RecordID', '') or '無ID'})"
+                for i, r in enumerate(rev_records)
+            ]
+            qb1, qb2, _ = st.columns([1.4, 1.5, 2.5])
+            with qb1:
+                if st.button("⚡ 預選疑似測試／低可信", use_container_width=True, key="batch_pick_test"):
+                    sus_idx = [
+                        i
+                        for i, r in enumerate(rev_records)
+                        if (r.get("Name") or "").strip().lower() in {"test", "qq", "aa", "123", "asdf", "測試"}
+                        or (r.get("Consistency") or "").strip().startswith("低")
+                    ]
+                    st.session_state["batch_del_select"] = sus_idx
+                    st.session_state.pop("batch_del_armed", None)
+                    st.rerun()
+            with qb2:
+                if filtered_records and len(filtered_records) < len(rev_records):
+                    if st.button(f"☑️ 預選目前篩選 ({len(filtered_records)} 筆)", use_container_width=True, key="batch_pick_filtered"):
+                        f_keys = {_record_dedup_key(r) for r in filtered_records}
+                        st.session_state["batch_del_select"] = [
+                            i for i, r in enumerate(rev_records) if _record_dedup_key(r) in f_keys
+                        ]
+                        st.session_state.pop("batch_del_armed", None)
+                        st.rerun()
+
+            selected_indices = st.multiselect(
+                "勾選要刪除的紀錄（可一次選多筆）：",
+                options=list(range(len(rev_records))),
+                format_func=lambda i: batch_labels[i],
+                key="batch_del_select",
+            )
+            if selected_indices:
+                if not st.session_state.get("batch_del_armed", False):
+                    if st.button(f"🗑️ 刪除所選 {len(selected_indices)} 筆紀錄", key="batch_del_arm"):
+                        st.session_state["batch_del_armed"] = True
+                        st.rerun()
+                else:
+                    st.warning(f"⚠️ 確定要永久刪除這 **{len(selected_indices)} 筆**紀錄嗎？此動作會同步從 Google 試算表與本機移除，無法復原。")
+                    bc1, bc2, _ = st.columns([1.4, 1, 3])
+                    with bc1:
+                        if st.button(f"✅ 確認永久刪除 ({len(selected_indices)} 筆)", type="primary", use_container_width=True, key="batch_del_ok"):
+                            targets = [rev_records[i] for i in selected_indices]
+                            cnt, b_err = delete_records(targets)
+                            st.session_state.pop("batch_del_armed", None)
+                            st.session_state.pop("batch_del_select", None)
+                            if b_err:
+                                st.error(f"部分或全部刪除失敗：{b_err}")
+                            else:
+                                st.toast(f"已批次刪除 {cnt or len(targets)} 筆紀錄！")
+                                st.rerun()
+                    with bc2:
+                        if st.button("取消", use_container_width=True, key="batch_del_cancel"):
+                            st.session_state.pop("batch_del_armed", None)
+                            st.rerun()
 
         st.markdown("---")
         st.subheader("🔎 查看單一受測者完整報告與逐題作答")
 
-        rev_records = list(reversed(records))
+        target_pool = filtered_records if filtered_records else rev_records
         options = [
-            f"{i + 1}. {r.get('Timestamp', '')}｜{r.get('Name', '')} — {r.get('FinalProfile', '')}"
-            for i, r in enumerate(rev_records)
+            f"{i + 1}. {r.get('Timestamp', '')}｜{r.get('Name', '') or '受測者'} — {r.get('FinalProfile', '')}"
+            for i, r in enumerate(target_pool)
         ]
         sel_idx = st.selectbox("選擇受測者（最新排最前）：", range(len(options)), format_func=lambda i: options[i])
-        rec = rev_records[sel_idx]
+        rec = target_pool[sel_idx]
 
         r_name = rec.get("Name", "") or "受測者"
         r_email = rec.get("Email", "") or "未填寫"
@@ -1669,13 +1829,33 @@ def render_admin_dashboard():
 
         _, c_badge, c_flags = evaluate_consistency(r_responses, r_scores)
         flag_str = "；".join(c_flags) if c_flags else "無異常"
+        p_color = profile_details.get(r_profile, {}).get("color", "#3b82f6")
+        speed_html = f" · {r_speed_emoji} {r_speed_label}" if r_speed_label else ""
+        rid_html = f'<a href="/?rid={html.escape(r_rid)}" target="_blank" style="color:#60a5fa; text-decoration:none;">🔗 開啟前台結果頁 (rid={html.escape(r_rid)})</a>' if r_rid else ""
 
         st.markdown(
-            f"- **姓名**：{r_name}　｜　**Email**：{r_email}　｜　**天賦角色**：`{r_profile}`\n"
-            f"- **四大能量**：發電機 `{d_p}%` ({r_scores['D']}題) / 火焰 `{b_p}%` ({r_scores['B']}題) / 節奏 `{t_p}%` ({r_scores['T']}題) / 鋼鐵 `{s_p}%` ({r_scores['S']}題)\n"
-            f"- **作答耗時**：{r_dur_txt}" + (f"（{r_speed_emoji} {r_speed_label}）" if r_speed_label else "") + "\n"
-            f"- **一致性檢查**：{c_badge}（{flag_str}）\n"
-            + (f"- **前台結果頁連結**：[/?rid={r_rid}](/?rid={r_rid})" if r_rid else "")
+            f"""
+            <div style="background:linear-gradient(135deg, #1e293b 0%, #0f172a 100%); border:1px solid #334155; border-left:5px solid {p_color}; border-radius:12px; padding:16px 20px; margin:10px 0 16px 0;">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+                    <div>
+                        <span style="font-size:1.35rem; font-weight:800; color:#f8fafc;">{html.escape(r_name)}</span>
+                        <span style="color:#94a3b8; font-size:0.9rem; margin-left:10px;">{html.escape(r_email)}</span>
+                    </div>
+                    <span style="background:{p_color}22; color:{p_color}; border:1px solid {p_color}66; padding:4px 12px; border-radius:999px; font-weight:700; font-size:0.95rem;">{html.escape(r_profile)}</span>
+                </div>
+                <div style="display:flex; gap:14px; flex-wrap:wrap; margin-bottom:10px; font-size:0.95rem;">
+                    <span><strong style="color:#fbbf24;">發電機</strong> {d_p}% ({r_scores['D']}題)</span>
+                    <span><strong style="color:#f87171;">火焰</strong> {b_p}% ({r_scores['B']}題)</span>
+                    <span><strong style="color:#a78bfa;">節奏</strong> {t_p}% ({r_scores['T']}題)</span>
+                    <span><strong style="color:#60a5fa;">鋼鐵</strong> {s_p}% ({r_scores['S']}題)</span>
+                </div>
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; color:#cbd5e1; font-size:0.88rem; border-top:1px solid #334155; padding-top:8px;">
+                    <span>⏱️ {r_dur_txt}{speed_html}　｜　{c_badge}（{html.escape(flag_str)}）</span>
+                    {rid_html}
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
         )
 
         # 產生該受測者的 4 頁完整 PDF（含致富法則）與 PNG 圖卡
@@ -1754,9 +1934,12 @@ def render_admin_dashboard():
                     st.rerun()
 
         st.markdown("#### 25 題逐題作答明細")
+        only_check_qs = st.checkbox("只看反向題與對立檢查題（Q1、Q18、Q21、Q22、Q23）", value=False, key=f"chk_only_{sel_idx}")
         detail_rows = []
         for q in questions:
             qid = q["id"]
+            if only_check_qs and qid not in (1, 18, 21, 22, 23):
+                continue
             ans = r_responses.get(qid, "")
             note = ""
             if qid == 18 and ans in opp_map:
