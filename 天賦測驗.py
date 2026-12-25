@@ -1,19 +1,33 @@
 import streamlit as st
-import pandas as pd
 import plotly.graph_objects as go
-import matplotlib.pyplot as plt
 import matplotlib
 matplotlib.use('Agg')
+import matplotlib.pyplot as plt
 import numpy as np
 import matplotlib.font_manager as fm
 from fpdf import FPDF
-import base64
+import html
 import os
 import io
+import re
 import csv
+import json
+import uuid
+import time
 import platform
 import glob
 from datetime import datetime
+from typing import Any, TypedDict, cast
+from matplotlib.projections.polar import PolarAxes
+import gspread
+from gspread.utils import ValueInputOption
+from google.oauth2.service_account import Credentials
+
+
+class QuestionItem(TypedDict):
+    id: int
+    q: str
+    opts: dict[str, str]
 
 # --- 跨平台中文字型偵測 ---
 def get_chinese_font():
@@ -35,88 +49,981 @@ def get_chinese_font():
 
 CN_FONT_NAME, CN_FONT_PATH = get_chinese_font()
 
-# --- 數據紀錄功能 ---
-def log_results_to_csv(name, responses, scores, final_profile):
+# --- 載入八大天賦順流致富法則 ---
+def load_wealth_rules():
+    rules_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wealth_rules.json")
+    if not os.path.isfile(rules_path):
+        return {}
+    try:
+        with open(rules_path, "r", encoding="utf-8") as f:
+            items = json.load(f)
+        return {f"{item['name']} ({item['en']})": item for item in items}
+    except Exception:
+        return {}
+
+WEALTH_RULES = load_wealth_rules()
+
+# --- 作答一致性檢查 ---
+def evaluate_consistency(responses, scores):
+    """比對對立題與分數分佈，回傳 (等級, 徽章文字, 衝突明細列表)"""
+    opposite = {"D": "T", "T": "D", "B": "S", "S": "B"}
+    name_map = {"D": "發電機", "B": "火焰", "T": "節奏", "S": "鋼鐵"}
+    flags = []
+
+    weakest = opposite.get(responses.get(18, ""), "")
+    strongest = responses.get(23, "")
+    if weakest and weakest == strongest:
+        flags.append(f"Q18(最弱) 與 Q23(最擅長) 同為【{name_map[weakest]}】")
+
+    never_like = opposite.get(responses.get(22, ""), "")
+    if never_like:
+        if never_like == responses.get(1, ""):
+            flags.append(f"Q22(絕不會) 與 Q1(朋友覺得) 同為【{name_map[never_like]}】")
+        if never_like == responses.get(21, ""):
+            flags.append(f"Q22(絕不會) 與 Q21(公認特質) 同為【{name_map[never_like]}】")
+
+    vals = list(scores.values())
+    if vals and (max(vals) - min(vals) <= 2):
+        flags.append(f"四項分數過於平均（{min(vals)}～{max(vals)} 分），傾向不明顯")
+
+    if not flags:
+        return "高", "🟢 作答一致（高可信）", flags
+    if len(flags) == 1:
+        return "中", "🟡 輕微矛盾（1 處）", flags
+    return "低", f"🔴 疑似亂答／無明顯傾向（{len(flags)} 處）", flags
+
+# --- 檔名淨化 ---
+def sanitize_filename(name):
+    return re.sub(r'[\\/:*?"<>|\r\n]+', '_', str(name)).strip() or "受測者"
+
+# --- 決策速度風格 ---
+def get_speed_style(duration_sec):
+    """依作答秒數回傳 (emoji, 標籤名稱, 短評)"""
+    if duration_sec < 45:
+        return "⚡", "閃電直覺派", "憑第一直覺迅速出手"
+    if duration_sec <= 120:
+        return "🎯", "流暢節奏派", "節奏明快、拿捏精準"
+    return "🔍", "深度思考派", "細心權衡每個細節"
+
+# --- 數據紀錄與查詢功能（支援 Google 試算表雲端永久同步 + 本機 CSV 雙寫備援）---
+CSV_HEADER: list[str] = (
+    ["Timestamp", "Name", "Email"]
+    + [f"Q{i + 1}" for i in range(25)]
+    + ["Dynamo%", "Blaze%", "Tempo%", "Steel%", "FinalProfile", "Consistency", "DurationSec", "RecordID"]
+)
+GSHEET_SCOPES: list[str] = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive",
+]
+
+
+def _get_gsheet_config() -> tuple[str, str, dict[str, Any]] | None:
+    """讀取 st.secrets 中的 [gsheets] 與 [gcp_service_account]；未設定則回傳 None"""
+    try:
+        if "gsheets" not in st.secrets or "gcp_service_account" not in st.secrets:
+            return None
+        gs_sec = st.secrets["gsheets"]
+        sheet_url = str(gs_sec.get("sheet_url", "") or "").strip()
+        ws_name = str(gs_sec.get("worksheet", "測驗紀錄") or "測驗紀錄").strip()
+        if not sheet_url:
+            return None
+        sa_dict: dict[str, Any] = {str(k): v for k, v in dict(st.secrets["gcp_service_account"]).items()}
+        pkey = str(sa_dict.get("private_key", "") or "")
+        if "BEGIN PRIVATE KEY" not in pkey or not sa_dict.get("client_email"):
+            return None
+        sa_dict["private_key"] = pkey.replace("\\n", "\n")
+        return sheet_url, ws_name, sa_dict
+    except Exception:
+        return None
+
+
+@st.cache_resource(show_spinner=False)
+def _get_gspread_client(creds_json: str) -> gspread.Client:
+    info = json.loads(creds_json)
+    creds = Credentials.from_service_account_info(info, scopes=GSHEET_SCOPES)
+    return gspread.authorize(creds)
+
+
+def _open_gsheet_worksheet() -> tuple[gspread.Worksheet | None, str]:
+    """開啟目標 Google 試算表分頁並確保第 1 列有標準標頭；回傳 (worksheet, error_msg)"""
+    cfg = _get_gsheet_config()
+    if cfg is None:
+        return None, ""
+    sheet_url, ws_name, sa_dict = cfg
+    client_email = str(sa_dict.get("client_email", ""))
+    try:
+        client = _get_gspread_client(json.dumps(sa_dict, sort_keys=True))
+        sh = client.open_by_url(sheet_url) if "http" in sheet_url else client.open_by_key(sheet_url)
+        if ws_name:
+            try:
+                ws = sh.worksheet(ws_name)
+            except gspread.WorksheetNotFound:
+                first_ws = sh.sheet1
+                if not first_ws.row_values(1):
+                    first_ws.update_title(ws_name)
+                    ws = first_ws
+                else:
+                    ws = sh.add_worksheet(title=ws_name, rows=1000, cols=len(CSV_HEADER) + 4)
+        else:
+            ws = sh.sheet1
+
+        first_row = ws.row_values(1)
+        if not first_row:
+            ws.append_row(CSV_HEADER, value_input_option=ValueInputOption.raw)
+        return ws, ""
+    except PermissionError:
+        return None, f"權限不足（403）：請到該 Google 試算表右上角點「共用」，將 `{client_email}` 設為「編輯者」。"
+    except Exception as e:
+        err_txt = str(e)
+        if "403" in err_txt or "PERMISSION_DENIED" in err_txt:
+            return None, f"權限不足（403）：請確認 Google Cloud 已啟用 Google Sheets API / Drive API，且試算表已共用給 `{client_email}`（編輯者）。"
+        return None, f"連線失敗：{err_txt}"
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def _fetch_gsheet_records_cached(sheet_url: str, ws_name: str) -> list[dict[str, str]]:
+    ws, err = _open_gsheet_worksheet()
+    if ws is None or err:
+        return []
+    all_vals = ws.get_all_values()
+    if len(all_vals) < 2:
+        return []
+    hdr = [c.strip() for c in all_vals[0]]
+    out: list[dict[str, str]] = []
+    for raw_r in all_vals[1:]:
+        if not any(c.strip() for c in raw_r):
+            continue
+        rec = {hdr[i]: (raw_r[i] if i < len(raw_r) else "") for i in range(len(hdr)) if hdr[i]}
+        out.append(rec)
+    return out
+
+
+def _record_dedup_key(rec: dict[str, str]) -> str:
+    rid = (rec.get("RecordID") or "").strip()
+    if rid:
+        return f"rid:{rid}"
+    return f"ts:{(rec.get('Timestamp') or '').strip()}|{(rec.get('Name') or '').strip()}|{(rec.get('FinalProfile') or '').strip()}"
+
+
+def _load_local_csv_records() -> list[dict[str, str]]:
+    file_path = "results_log.csv"
+    if not os.path.isfile(file_path):
+        return []
+    try:
+        with open(file_path, "r", encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f)
+            return [
+                {str(k): str(v or "") for k, v in r.items() if k is not None}
+                for r in reader
+                if any((v or "").strip() for v in r.values())
+            ]
+    except Exception:
+        return []
+
+
+def log_results_to_csv(name, email, responses, scores, final_profile, consistency_note="高", duration_sec=0.0):
     file_path = "results_log.csv"
     file_exists = os.path.isfile(file_path)
-    
-    # 準備題目的標頭 (Q1, Q2, ..., Q25)
-    q_headers = [f"Q{i+1}" for i in range(25)]
-    header = ["Timestamp", "Name"] + q_headers + ["Dynamo%", "Blaze%", "Tempo%", "Steel%", "FinalProfile"]
-    
-    # 計算百分比
+    rid = uuid.uuid4().hex[:8]
+
     total = sum(scores.values()) if sum(scores.values()) > 0 else 1
     d_pct = round((scores["D"] / total) * 100)
     b_pct = round((scores["B"] / total) * 100)
     t_pct = round((scores["T"] / total) * 100)
     s_pct = round((scores["S"] / total) * 100)
-    
-    # 準備紀錄行
-    # responses 是一個字典 {step_index: 'D/B/T/S'}
-    ans_row = [responses.get(i, "") for i in range(25)]
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    row = [timestamp, name] + ans_row + [d_pct, b_pct, t_pct, s_pct, final_profile]
-    
-    with open(file_path, "a", newline="", encoding="utf-8-sig") as f:
-        writer = csv.writer(f)
-        if not file_exists:
-            writer.writerow(header)
-        writer.writerow(row)
 
-# --- PDF 生成函式 ---
-def create_pdf(name, profile_name, profile_data, scores):
+    ans_row = [responses.get(i + 1, "") for i in range(25)]
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    row = [timestamp, name, email] + ans_row + [d_pct, b_pct, t_pct, s_pct, final_profile, consistency_note, duration_sec, rid]
+
+    # 1. 優先寫入 Google 試算表（若已設定雲端 Secrets）
+    ws, _ = _open_gsheet_worksheet()
+    if ws is not None:
+        try:
+            ws.append_row([str(v) for v in row], value_input_option=ValueInputOption.user_entered)
+            _fetch_gsheet_records_cached.clear()
+        except Exception:
+            pass
+
+    # 2. 同步寫入本機 CSV 作為快取與備援
+    try:
+        if file_exists:
+            with open(file_path, "r", encoding="utf-8-sig", newline="") as f:
+                existing_header = next(csv.reader(f), None)
+            if existing_header != CSV_HEADER:
+                os.replace(file_path, f"results_log_備份_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv")
+                file_exists = False
+
+        with open(file_path, "a", newline="", encoding="utf-8-sig") as f:
+            writer = csv.writer(f)
+            if not file_exists:
+                writer.writerow(CSV_HEADER)
+            writer.writerow(row)
+    except Exception:
+        pass
+    return rid
+
+
+def sync_local_records_to_gsheet() -> tuple[int, str]:
+    """將本機 results_log.csv 中尚未存在於 Google 試算表的舊紀錄批次補傳上雲端"""
+    ws, err = _open_gsheet_worksheet()
+    if ws is None:
+        return 0, err or "尚未設定 Google 試算表 Secrets"
+    try:
+        _fetch_gsheet_records_cached.clear()
+        cfg = _get_gsheet_config()
+        cloud_recs = _fetch_gsheet_records_cached(cfg[0], cfg[1]) if cfg else []
+        cloud_keys = {_record_dedup_key(r) for r in cloud_recs}
+        local_recs = _load_local_csv_records()
+        missing_rows: list[list[str]] = []
+        for r in local_recs:
+            if _record_dedup_key(r) not in cloud_keys:
+                missing_rows.append([str(r.get(col, "") or "") for col in CSV_HEADER])
+        if missing_rows:
+            ws.append_rows(missing_rows, value_input_option=ValueInputOption.user_entered)
+            _fetch_gsheet_records_cached.clear()
+        return len(missing_rows), ""
+    except Exception as e:
+        return 0, str(e)
+
+
+def records_to_csv_bytes(records: list[dict[str, str]]) -> bytes:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(CSV_HEADER)
+    for r in records:
+        writer.writerow([r.get(col, "") for col in CSV_HEADER])
+    return buf.getvalue().encode("utf-8-sig")
+
+
+def load_all_records() -> list[dict[str, str]]:
+    """合併讀取 Google 試算表（雲端永久資料）與本機 CSV（自動依 RecordID 去重）"""
+    merged: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    cfg = _get_gsheet_config()
+    if cfg is not None:
+        for r in _fetch_gsheet_records_cached(cfg[0], cfg[1]):
+            k = _record_dedup_key(r)
+            if k not in seen:
+                seen.add(k)
+                merged.append(r)
+
+    for r in _load_local_csv_records():
+        k = _record_dedup_key(r)
+        if k not in seen:
+            seen.add(k)
+            merged.append(r)
+
+    merged.sort(key=lambda x: x.get("Timestamp", ""))
+    return merged
+
+
+def load_result_by_rid(rid):
+    """依網址 ?rid= 還原測驗結果（支援本機 CSV 與 Google 試算表雲端還原，伺服器重啟也不失效）"""
+    if not rid:
+        return None
+    for rec in reversed(load_all_records()):
+        if (rec.get("RecordID") or "").strip() == rid:
+            responses = {
+                i + 1: (rec.get(f"Q{i + 1}") or "").strip()
+                for i in range(25)
+                if (rec.get(f"Q{i + 1}") or "").strip()
+            }
+            try:
+                dur = float((rec.get("DurationSec") or "").strip() or 0.0)
+            except ValueError:
+                dur = 0.0
+            return {
+                "uname": rec.get("Name", ""),
+                "uemail": rec.get("Email", ""),
+                "responses": responses,
+                "duration_sec": dur,
+            }
+    return None
+
+# --- 開發者後台輔助函式 ---
+def get_admin_key():
+    try:
+        key = str(st.secrets["admin"]["admin_key"]).strip()
+        if key:
+            return key
+    except Exception:
+        pass
+    return "dev2026"
+
+
+def get_option_label(q_dict, energy_code):
+    for label, val in q_dict["opts"].items():
+        if val == energy_code:
+            return label
+    return "（未作答）"
+
+def _hex_to_rgb(hex_color):
+    h = hex_color.lstrip('#')
+    return tuple(int(h[i:i+2], 16) for i in (0, 2, 4))
+
+# --- PDF 專用白底雷達圖 ---
+@st.cache_data(show_spinner=False)
+def generate_radar_only_image(d_p, b_p, t_p, s_p):
+    """生成白底商務版純雷達圖（供 PDF 第 1 頁嵌入）"""
+    fig_r = plt.figure(figsize=(6.5, 6.5), facecolor='#ffffff')
+    radar_ax = cast(PolarAxes, fig_r.add_axes((0.12, 0.12, 0.76, 0.76), polar=True, facecolor='#ffffff'))
+    radar_ax.set_theta_zero_location('N')
+    radar_ax.set_theta_direction(-1)
+
+    angles = np.linspace(0, 2 * np.pi, 8, endpoint=False).tolist()
+    r_data = [
+        d_p, (d_p + b_p)/2, b_p, (b_p + t_p)/2,
+        t_p, (t_p + s_p)/2, s_p, (s_p + d_p)/2
+    ]
+    angles += angles[:1]
+    r_data += r_data[:1]
+    radar_labels = ['創作者', '明星', '支持者', '媒合者', '商人', '積蓄者', '地主', '技師']
+    max_v = max(r_data) * 1.2 if max(r_data) > 0 else 10
+
+    for lvl in [0.2, 0.4, 0.6, 0.8, 1.0]:
+        radar_ax.plot(angles, [max_v * lvl] * 9, '-', color='#cbd5e1', linewidth=0.9)
+    for a in angles[:-1]:
+        radar_ax.plot([a, a], [0, max_v], '--', color='#cbd5e1', linewidth=0.9)
+
+    radar_ax.fill(angles, r_data, color='#2563eb', alpha=0.18)
+    radar_ax.plot(angles, r_data, color='#2563eb', linewidth=2.5)
+    radar_ax.scatter(angles[:-1], r_data[:-1], color='#f59e0b', s=55, zorder=5)
+    for a in angles[:-1]:
+        radar_ax.scatter([a], [max_v * 1.02], color='#f59e0b', s=45, zorder=5)
+
+    radar_ax.set_ylim(0, max_v * 1.1)
+    radar_ax.set_xticks(angles[:-1])
+    radar_ax.set_xticklabels(radar_labels, fontsize=12, color='#1e293b',
+                             fontfamily=CN_FONT_NAME, fontweight='bold')
+    radar_ax.set_yticklabels([])
+    radar_ax.spines['polar'].set_visible(False)
+    radar_ax.grid(False)
+
+    radar_ax.text(0, max_v * 0.55, '發電機', fontsize=11, color='#d97706',
+                  ha='center', va='center', fontfamily=CN_FONT_NAME, fontweight='bold')
+    radar_ax.text(np.pi/2, max_v * 0.55, '火焰', fontsize=11, color='#dc2626',
+                  ha='center', va='center', fontfamily=CN_FONT_NAME, fontweight='bold')
+    radar_ax.text(np.pi, max_v * 0.55, '節奏', fontsize=11, color='#7c3aed',
+                  ha='center', va='center', fontfamily=CN_FONT_NAME, fontweight='bold')
+    radar_ax.text(3*np.pi/2, max_v * 0.55, '鋼鐵', fontsize=11, color='#2563eb',
+                  ha='center', va='center', fontfamily=CN_FONT_NAME, fontweight='bold')
+    radar_ax.text(np.pi * 1.25, max_v * 0.35, '內傾', fontsize=10, color='#64748b',
+                  ha='center', va='center', fontfamily=CN_FONT_NAME)
+    radar_ax.text(np.pi * 0.75, max_v * 0.35, '外傾', fontsize=10, color='#64748b',
+                  ha='center', va='center', fontfamily=CN_FONT_NAME)
+
+    buf = io.BytesIO()
+    fig_r.savefig(buf, format='png', dpi=160, bbox_inches='tight', facecolor='#ffffff', edgecolor='none')
+    buf.seek(0)
+    plt.close(fig_r)
+    return buf.getvalue()
+
+# --- PDF 生成函式（白底商務列印版・4 頁完整報告）---
+@st.cache_data(show_spinner=False)
+def create_pdf(name, profile_name, profile_data, scores, duration_text="", speed_label="", img_bytes=None, strategies=None, wealth_info=None):
     pdf = FPDF()
-    pdf.add_page()
-    
-    # 註冊中文字型 (自動偵測平台)
+    pdf.set_margins(14, 12, 14)
+    pdf.set_auto_page_break(auto=False)
+
     font_to_use = "Arial"
     if CN_FONT_PATH and os.path.exists(CN_FONT_PATH):
         try:
-            pdf.add_font('chinese', '', CN_FONT_PATH, uni=True)
+            pdf.add_font('chinese', '', CN_FONT_PATH)
             font_to_use = 'chinese'
-            pdf.set_font('chinese', size=12)
-        except:
-            pdf.set_font('Arial', size=12)
+            pdf.set_font('chinese', size=11)
+        except Exception:
+            pdf.set_font('Arial', size=11)
     else:
-        pdf.set_font('Arial', size=12)
+        pdf.set_font('Arial', size=11)
 
-    # 標題
-    pdf.set_font(font_to_use, size=24)
-    pdf.cell(200, 20, txt=f"天賦原動力測驗報告：{name}", ln=True, align='C')
-    
-    # 測驗結果
+    if font_to_use != 'chinese':
+        return None
+
+    tr, tg, tb = _hex_to_rgb(profile_data.get("color", "#3b82f6"))
+    total_pages = 4 if strategies else 3
+    total = sum(scores.values()) or 1
+    d_pct = round(scores["D"] / total * 100)
+    b_pct = round(scores["B"] / total * 100)
+    t_pct = round(scores["T"] / total * 100)
+    s_pct = round(scores["S"] / total * 100)
+
+    # ==================== 第 1 頁：總覽 + 雷達圖 ====================
+    pdf.add_page()
+
+    # 頂部主題色橫幅
+    pdf.set_fill_color(tr, tg, tb)
+    pdf.rect(14, 12, 182, 22, style="F")
+    pdf.set_text_color(255, 255, 255)
+    pdf.set_font(font_to_use, size=17)
+    pdf.set_xy(18, 14)
+    pdf.cell(100, 9, text="天賦能量圖譜｜個人分析報告")
+    pdf.set_font(font_to_use, size=10)
+    pdf.set_xy(18, 24)
+    pdf.cell(85, 7, text=f"受測者：{name}")
+    if duration_text:
+        dur_str = f"作答耗時：{duration_text}（{speed_label}）" if speed_label else f"作答耗時：{duration_text}"
+        pdf.set_xy(105, 24)
+        pdf.cell(87, 7, text=dur_str, align="R")
+
+    # 角色核心定位卡
+    pdf.set_fill_color(248, 250, 252)
+    pdf.set_draw_color(226, 232, 240)
+    pdf.rect(14, 39, 182, 24, style="FD")
+    pdf.set_fill_color(tr, tg, tb)
+    pdf.rect(14, 39, 2.5, 24, style="F")
+    pdf.set_text_color(tr, tg, tb)
     pdf.set_font(font_to_use, size=16)
-    pdf.cell(200, 15, txt=f"您的天賦角色：{profile_name}", ln=True, align='C')
-    
-    # 能量分佈
+    pdf.set_xy(20, 41)
+    pdf.cell(170, 9, text=profile_name)
+    pdf.set_text_color(51, 65, 85)
+    pdf.set_font(font_to_use, size=10)
+    pdf.set_xy(20, 51)
+    pdf.multi_cell(172, 5.5, text=profile_data["desc"], new_x="LMARGIN", new_y="NEXT")
+
+    # 四大能量卡片（4 欄並排 + 進度條）
+    energies = [
+        ("發電機 (Dynamo)", d_pct, scores["D"], (217, 119, 6)),
+        ("火焰 (Blaze)", b_pct, scores["B"], (220, 38, 38)),
+        ("節奏 (Tempo)", t_pct, scores["T"], (124, 58, 237)),
+        ("鋼鐵 (Steel)", s_pct, scores["S"], (37, 99, 235)),
+    ]
+    card_w, gap, start_x, card_y = 43.0, 3.33, 14.0, 68.0
+    for idx, (ename, epct, eraw, (er, eg, eb)) in enumerate(energies):
+        cx = start_x + idx * (card_w + gap)
+        pdf.set_fill_color(248, 250, 252)
+        pdf.set_draw_color(226, 232, 240)
+        pdf.rect(cx, card_y, card_w, 25, style="FD")
+        pdf.set_text_color(er, eg, eb)
+        pdf.set_font(font_to_use, size=9)
+        pdf.set_xy(cx + 2, card_y + 2)
+        pdf.cell(card_w - 4, 5, text=ename, align="C")
+        pdf.set_text_color(15, 23, 42)
+        pdf.set_font(font_to_use, size=14)
+        pdf.set_xy(cx + 2, card_y + 8)
+        pdf.cell(card_w - 4, 7, text=f"{epct}%", align="C")
+        pdf.set_text_color(100, 116, 139)
+        pdf.set_font(font_to_use, size=8)
+        pdf.set_xy(cx + 2, card_y + 15)
+        pdf.cell(card_w - 4, 4, text=f"({eraw}/{total} 題)", align="C")
+        # 進度條底軌 + 填色
+        bar_x, bar_y, bar_w = cx + 4, card_y + 20.5, card_w - 8
+        pdf.set_fill_color(226, 232, 240)
+        pdf.rect(bar_x, bar_y, bar_w, 2.2, style="F")
+        pdf.set_fill_color(er, eg, eb)
+        pdf.rect(bar_x, bar_y, max(1.0, bar_w * epct / 100.0), 2.2, style="F")
+
+    # 八角雷達圖
+    pdf.set_text_color(30, 41, 59)
     pdf.set_font(font_to_use, size=12)
-    pdf.ln(10)
-    pdf.cell(200, 10, txt=f"發電機 (Dynamo): {scores['D']}", ln=True)
-    pdf.cell(200, 10, txt=f"火焰 (Blaze): {scores['B']}", ln=True)
-    pdf.cell(200, 10, txt=f"節奏 (Tempo): {scores['T']}", ln=True)
-    pdf.cell(200, 10, txt=f"鋼鐵 (Steel): {scores['S']}", ln=True)
+    pdf.set_xy(14, 100)
+    pdf.cell(182, 8, text="八維天賦能量雷達圖", align="C")
+    if img_bytes is not None:
+        pdf.image(io.BytesIO(img_bytes), x=35, y=110, w=140)
+
+    # 第 1 頁頁尾
+    pdf.set_text_color(148, 163, 184)
+    pdf.set_font(font_to_use, size=9)
+    pdf.set_xy(14, 282)
+    pdf.cell(182, 5, text=f"天賦能量圖譜 · 個人分析報告 (1 / {total_pages})", align="C")
+
+    # ==================== 第 2 頁：順流致富法則總結（完整書版）====================
+    pdf.add_page()
+    wi = wealth_info or {}
+    p_num = str(wi.get("num") or "")
+    freq_txt = str(wi.get("freq") or profile_data["freq"])
+    action_txt = str(wi.get("action") or profile_data["action"])
+    think_txt = str(wi.get("thinking") or profile_data["thinking"])
+    wkey_txt = str(wi.get("wealth_key") or profile_data["wealth_flow"])
+    sec_txt = str(wi.get("secondary") or "")
+    str_txt = str(wi.get("strength") or profile_data["strength"])
+    bld_txt = str(wi.get("blindspot") or profile_data["blindspot"])
+    suc_txt = str(wi.get("success") or profile_data["success"])
+    fai_txt = str(wi.get("failure") or profile_data["failure"])
+    fam_txt = str(wi.get("role_models") or profile_data["famous"])
+
+    # 頂部主題色橫幅
+    banner_title = f"{p_num}  {profile_name} — 順流致富法則".strip()
+    pdf.set_fill_color(tr, tg, tb)
+    pdf.rect(14, 12, 182, 18, style="F")
+    pdf.set_text_color(255, 255, 255)
+    pdf.set_font(font_to_use, size=16)
+    pdf.set_xy(18, 13.5)
+    pdf.cell(174, 8, text=banner_title)
+    pdf.set_font(font_to_use, size=9)
+    pdf.set_xy(18, 22.5)
+    pdf.cell(174, 5.5, text=f"受測者：{name}    ｜    主導頻率：{freq_txt}    ｜    財富創造關鍵：{wkey_txt}")
+
+    # 1. 角色檔案卡（淡主題色框，整合總結表與定位）
+    tint_rgb = tuple(int(255 - (255 - c) * 0.08) for c in (tr, tg, tb))
+    y = 33.0
+    pdf.set_fill_color(*tint_rgb)
+    pdf.set_draw_color(tr, tg, tb)
+    pdf.set_line_width(0.3)
+    pdf.rect(14, y, 182, 26, style="FD")
+    pdf.set_line_width(0.2)
+    pdf.set_font(font_to_use, size=9)
+    pdf.set_text_color(30, 41, 59)
+
+    pdf.set_xy(18, y + 2.5)
+    pdf.cell(56, 5.5, text=f"主導的財富頻率：{freq_txt}")
+    pdf.set_xy(76, y + 2.5)
+    pdf.cell(54, 5.5, text=f"行為傾向：{action_txt}")
+    pdf.set_xy(132, y + 2.5)
+    pdf.cell(60, 5.5, text=f"思維傾向：{think_txt}")
+
+    pdf.set_xy(18, y + 9.8)
+    pdf.cell(102, 5.5, text=f"財富創造關鍵：{wkey_txt}")
+    pdf.set_xy(122, y + 9.8)
+    pdf.cell(70, 5.5, text=f"次要類別：{sec_txt}" if sec_txt else f"最佳定位：{profile_data['best_role']}")
+
+    pdf.set_xy(18, y + 17.2)
+    pdf.cell(174, 5.5, text=f"最佳定位：{profile_data['best_role']}    ｜    適合發展：{profile_data['dev_area']}")
+
+    # 自動選擇能塞進單頁的字級與行距（確保明星等長文也不溢出）
+    y_start = 63.0
+    col_w = 88.0
+
+    def _count_lines(w: float, h: float, txt: str) -> int:
+        lines = cast(list[str], pdf.multi_cell(w, h, text=txt, align="L", dry_run=True, output="LINES"))
+        return len(lines)
+
+    def _measure_p2(sz: int, l_h: float, gap: float) -> tuple[float, float, float, float, int, float]:
+        pdf.set_font(font_to_use, size=sz)
+        sl = _count_lines(col_w - 8, l_h, str_txt)
+        bl = _count_lines(col_w - 8, l_h, bld_txt)
+        bh = max(sl, bl) * l_h + 12.5
+
+        def _card_h(txt: str) -> float:
+            paras = [pp.strip() for pp in txt.split("\n") if pp.strip()]
+            nl = sum(_count_lines(172, l_h, pp) for pp in paras)
+            pg = max(0, len(paras) - 1) * 1.6
+            return 10.5 + nl * l_h + pg + 2.5
+
+        sh = _card_h(suc_txt)
+        fh = _card_h(fai_txt)
+        tl = _count_lines(174, l_h, f"團隊角色：{profile_data['team_role']}")
+        fl = _count_lines(174, l_h, f"值得學習的代表人物：{fam_txt}")
+        th = (tl + fl) * l_h + 12.5
+        total_y = y_start + bh + gap + sh + gap + fh + gap + th
+        return total_y, bh, sh, fh, tl, th
+
+    p2_candidates: list[tuple[int, float, float]] = [(9, 4.75, 3.8), (8, 4.35, 3.1), (8, 4.1, 2.8)]
+    b_sz, l_h, gap = p2_candidates[-1]
+    _, box_h, _, _, t_lines, team_h = _measure_p2(b_sz, l_h, gap)
+    for cand_sz, cand_lh, cand_gap in p2_candidates:
+        res = _measure_p2(cand_sz, cand_lh, cand_gap)
+        b_sz, l_h, gap = cand_sz, cand_lh, cand_gap
+        _, box_h, _, _, t_lines, team_h = res
+        if res[0] <= 278.0:
+            break
+
+    y = y_start
+
+    # 2. 雙欄對比卡（核心優點 vs 潛在缺點）
+    pdf.set_fill_color(240, 253, 244)
+    pdf.set_draw_color(34, 197, 94)
+    pdf.rect(14, y, col_w, box_h, style="FD")
+    pdf.set_text_color(21, 128, 61)
+    pdf.set_font(font_to_use, size=10)
+    pdf.set_xy(18, y + 2.5)
+    pdf.cell(col_w - 8, 5.5, text="核心優點")
+    pdf.set_text_color(30, 41, 59)
+    pdf.set_font(font_to_use, size=b_sz)
+    pdf.set_xy(18, y + 9.2)
+    pdf.multi_cell(col_w - 8, l_h, text=str_txt, align="L", new_x="LMARGIN", new_y="NEXT")
+
+    rx = 14 + col_w + 6
+    pdf.set_fill_color(254, 242, 242)
+    pdf.set_draw_color(239, 68, 68)
+    pdf.rect(rx, y, col_w, box_h, style="FD")
+    pdf.set_text_color(185, 28, 28)
+    pdf.set_font(font_to_use, size=10)
+    pdf.set_xy(rx + 4, y + 2.5)
+    pdf.cell(col_w - 8, 5.5, text="潛在缺點")
+    pdf.set_text_color(30, 41, 59)
+    pdf.set_font(font_to_use, size=b_sz)
+    pdf.set_xy(rx + 4, y + 9.2)
+    pdf.multi_cell(col_w - 8, l_h, text=bld_txt, align="L", new_x="LMARGIN", new_y="NEXT")
+
+    y += box_h + gap
+
+    # 3. 成功之道 & 失敗導因（完整書版，支援多段落）
+    for title_txt, body_txt, accent, bg_c, brd_c in [
+        ("成功之道", suc_txt, (37, 99, 235), (248, 250, 252), (226, 232, 240)),
+        ("失敗導因", fai_txt, (217, 119, 6), (255, 251, 235), (253, 230, 138)),
+    ]:
+        paras = [pp.strip() for pp in body_txt.split("\n") if pp.strip()]
+        pdf.set_font(font_to_use, size=b_sz)
+        nl = sum(_count_lines(172, l_h, pp) for pp in paras)
+        pg = max(0, len(paras) - 1) * 1.6
+        ch = 10.5 + nl * l_h + pg + 2.5
+
+        pdf.set_fill_color(*bg_c)
+        pdf.set_draw_color(*brd_c)
+        pdf.rect(14, y, 182, ch, style="FD")
+        pdf.set_fill_color(*accent)
+        pdf.rect(14, y, 2.2, ch, style="F")
+        pdf.set_text_color(*accent)
+        pdf.set_font(font_to_use, size=10)
+        pdf.set_xy(20, y + 2.5)
+        pdf.cell(172, 5.5, text=title_txt)
+        cur_y = y + 9.2
+        pdf.set_text_color(30, 41, 59)
+        pdf.set_font(font_to_use, size=b_sz)
+        for pidx, pp in enumerate(paras):
+            pdf.set_xy(20, cur_y)
+            pl = _count_lines(172, l_h, pp)
+            pdf.multi_cell(172, l_h, text=pp, align="L", new_x="LMARGIN", new_y="NEXT")
+            cur_y += pl * l_h + (1.6 if pidx < len(paras) - 1 else 0)
+        y += ch + gap
+
+    # 4. 團隊角色、代表人物與黃金鐵三角
+    pdf.set_fill_color(241, 245, 249)
+    pdf.set_draw_color(203, 213, 225)
+    pdf.rect(14, y, 182, team_h, style="FD")
+    pdf.set_fill_color(51, 65, 85)
+    pdf.rect(14, y, 2.2, team_h, style="F")
+    pdf.set_text_color(30, 41, 59)
+    pdf.set_font(font_to_use, size=b_sz)
+    pdf.set_xy(19, y + 2.5)
+    pdf.multi_cell(174, l_h, text=f"團隊角色：{profile_data['team_role']}", align="L", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_xy(19, y + 2.5 + t_lines * l_h + 1.2)
+    pdf.multi_cell(174, l_h, text=f"值得學習的代表人物：{fam_txt}", align="L", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_text_color(71, 85, 105)
+    pdf.set_xy(19, y + team_h - 7.0)
+    pdf.cell(174, 5.5, text=f"黃金鐵三角：{profile_data['triangle']}    ｜    相反屬性：{profile_data['opposite']}")
+
+    # 第 2 頁頁尾
+    pdf.set_text_color(148, 163, 184)
+    pdf.set_font(font_to_use, size=9)
+    pdf.set_xy(14, 282)
+    pdf.cell(182, 5, text=f"天賦能量圖譜 · 個人分析報告 (2 / {total_pages})", align="C")
+
+    # ==================== 第 3 頁：專屬順流致富六大策略 ====================
+    if strategies:
+        pdf.add_page()
+        pdf.set_text_color(71, 85, 105)
+        pdf.set_font(font_to_use, size=11)
+        pdf.set_xy(14, 12)
+        pdf.cell(182, 7, text=f"{name}｜{profile_name} — 順流致富六大策略")
+        pdf.set_draw_color(tr, tg, tb)
+        pdf.set_line_width(0.6)
+        pdf.line(14, 20, 196, 20)
+        pdf.set_line_width(0.2)
+
+        p_short = profile_name.split(" ")[0]
+        pdf.set_text_color(tr, tg, tb)
+        pdf.set_font(font_to_use, size=13)
+        pdf.set_xy(14, 23.5)
+        pdf.cell(182, 7, text=f"{p_short}的順流致富策略（六大步驟）")
+
+        sy = 33.0
+        inner_x = 20.0
+        inner_w = 172.0
+        line_h = 4.95
+        for st_item in strategies:
+            paragraphs = [para.strip() for para in st_item["content"].split("\n") if para.strip()]
+            pdf.set_font(font_to_use, size=9)
+            n_lines = sum(_count_lines(inner_w, line_h, para) for para in paragraphs)
+            para_gaps = max(0, len(paragraphs) - 1) * 2.0
+            ch = 3.2 + 6.0 + 1.2 + n_lines * line_h + para_gaps + 3.8
+
+            pdf.set_fill_color(248, 250, 252)
+            pdf.set_draw_color(226, 232, 240)
+            pdf.rect(14, sy, 182, ch, style="FD")
+            pdf.set_fill_color(tr, tg, tb)
+            pdf.rect(14, sy, 2.2, ch, style="F")
+
+            pdf.set_text_color(tr, tg, tb)
+            pdf.set_font(font_to_use, size=10)
+            pdf.set_xy(inner_x, sy + 3.0)
+            pdf.cell(inner_w, 6.0, text=st_item["title"])
+
+            cur_y = sy + 10.2
+            pdf.set_text_color(30, 41, 59)
+            pdf.set_font(font_to_use, size=9)
+            for idx, para in enumerate(paragraphs):
+                pdf.set_xy(inner_x, cur_y)
+                plines = _count_lines(inner_w, line_h, para)
+                pdf.multi_cell(inner_w, line_h, text=para, align="L", new_x="LMARGIN", new_y="NEXT")
+                cur_y += plines * line_h
+                if idx < len(paragraphs) - 1:
+                    cur_y += 2.0
+
+            sy += ch + 3.2
+
+        pdf.set_text_color(148, 163, 184)
+        pdf.set_font(font_to_use, size=9)
+        pdf.set_xy(14, 282)
+        pdf.cell(182, 5, text=f"天賦能量圖譜 · 個人分析報告 (3 / {total_pages})", align="C")
+
+    # ==================== 第 4 頁：附錄｜八大天賦與搭檔速查表 ====================
+    pdf.add_page()
+    pdf.set_text_color(71, 85, 105)
+    pdf.set_font(font_to_use, size=11)
+    pdf.set_xy(14, 12)
+    pdf.cell(182, 7, text=f"{name}｜附錄：八大天賦與搭檔速查表")
+    pdf.set_draw_color(tr, tg, tb)
+    pdf.set_line_width(0.6)
+    pdf.line(14, 20, 196, 20)
+    pdf.set_line_width(0.2)
+
+    pdf.set_text_color(71, 85, 105)
+    pdf.set_font(font_to_use, size=9)
+    pdf.set_xy(14, 23)
+    pdf.cell(182, 6, text=f"對照你的「黃金鐵三角（{profile_data['triangle']}）」與相反屬性，快速掌握團隊互補與合作切入點。")
+
+    # 表頭
+    col_ws = [32.0, 34.0, 90.0, 26.0]  # sum = 182
+    col_titles = ["天賦角色", "頻率 / 定位", "核心特質與財富關鍵", "與你的關係"]
+    ty = 32.0
+    pdf.set_fill_color(30, 41, 59)
+    pdf.set_text_color(255, 255, 255)
+    pdf.set_font(font_to_use, size=9)
+    tx = 14.0
+    for cw, ct in zip(col_ws, col_titles):
+        pdf.rect(tx, ty, cw, 8.5, style="F")
+        pdf.set_xy(tx + 2, ty)
+        pdf.cell(cw - 4, 8.5, text=ct, align="L")
+        tx += cw
+    ty += 8.5
+
+    triangle_names = [t.strip() for t in profile_data["triangle"].split("、")]
+    opp_txt = profile_data["opposite"]
+    row_h = 29.0
+    for r_idx, (p_key, p_item) in enumerate(profile_details.items()):
+        p_zh = p_key.split(" ")[0]
+        p_en = p_key.split("(")[1].rstrip(")") if "(" in p_key else ""
+        pr, pg, pb = _hex_to_rgb(p_item["color"])
+
+        # 判斷與受測者的關係
+        is_self = (p_key == profile_name)
+        is_partner = (not is_self) and (p_zh in triangle_names)
+        is_opp = (not is_self) and (
+            (p_zh in opp_txt)
+            or ("發電機" in opp_txt and p_item["freq"] == "發電機")
+            or ("火焰" in opp_txt and p_item["freq"] == "火焰")
+            or ("節奏" in opp_txt and p_item["freq"] == "節奏")
+            or ("鋼鐵" in opp_txt and p_item["freq"] == "鋼鐵")
+        )
+
+        if is_self:
+            bg_c = tint_rgb
+            rel_label = "你的角色"
+            rel_rgb = (tr, tg, tb)
+        elif is_partner:
+            bg_c = (255, 251, 235)
+            rel_label = "黃金鐵三角"
+            rel_rgb = (217, 119, 6)
+        elif is_opp:
+            bg_c = (254, 242, 242)
+            rel_label = "相反屬性"
+            rel_rgb = (185, 28, 28)
+        else:
+            bg_c = (248, 250, 252) if r_idx % 2 == 0 else (255, 255, 255)
+            rel_label = "一般互補"
+            rel_rgb = (100, 116, 139)
+
+        pdf.set_fill_color(*bg_c)
+        pdf.set_draw_color(226, 232, 240)
+        pdf.rect(14, ty, 182, row_h, style="FD")
+        pdf.set_fill_color(*((tr, tg, tb) if is_self else (pr, pg, pb)))
+        pdf.rect(14, ty, 2.5 if is_self else 1.8, row_h, style="F")
+
+        cx = 14.0
+        # Col 0: 天賦角色
+        pdf.set_text_color(pr, pg, pb)
+        pdf.set_font(font_to_use, size=10)
+        pdf.set_xy(cx + 3.5, ty + 7.5)
+        pdf.cell(col_ws[0] - 4, 5.5, text=p_zh)
+        pdf.set_text_color(100, 116, 139)
+        pdf.set_font(font_to_use, size=8)
+        pdf.set_xy(cx + 3.5, ty + 14.0)
+        pdf.cell(col_ws[0] - 4, 4.5, text=p_en)
+        cx += col_ws[0]
+
+        # Col 1: 頻率 / 定位
+        pdf.set_text_color(30, 41, 59)
+        pdf.set_font(font_to_use, size=9)
+        pdf.set_xy(cx + 2, ty + 7.0)
+        pdf.cell(col_ws[1] - 3, 5.0, text=p_item["freq"])
+        pdf.set_text_color(71, 85, 105)
+        pdf.set_font(font_to_use, size=8)
+        pdf.set_xy(cx + 2, ty + 13.5)
+        pdf.multi_cell(col_ws[1] - 3, 4.2, text=p_item["best_role"], align="L", new_x="LMARGIN", new_y="NEXT")
+        cx += col_ws[1]
+
+        # Col 2: 核心特質與財富關鍵
+        pdf.set_text_color(15, 23, 42)
+        pdf.set_font(font_to_use, size=9)
+        pdf.set_xy(cx + 2, ty + 3.0)
+        pdf.cell(col_ws[2] - 4, 4.8, text=f"財富之流：{p_item['wealth_flow']}")
+        pdf.set_text_color(51, 65, 85)
+        pdf.set_font(font_to_use, size=8)
+        pdf.set_xy(cx + 2, ty + 9.0)
+        pdf.multi_cell(col_ws[2] - 4, 4.2, text=p_item["desc"], align="L", new_x="LMARGIN", new_y="NEXT")
+        cx += col_ws[2]
+
+        # Col 3: 與你的關係
+        pdf.set_text_color(*rel_rgb)
+        pdf.set_font(font_to_use, size=9 if (is_self or is_partner) else 8)
+        pdf.set_xy(cx + 1, ty)
+        pdf.cell(col_ws[3] - 2, row_h, text=rel_label, align="C")
+
+        ty += row_h
+
+    pdf.set_text_color(148, 163, 184)
+    pdf.set_font(font_to_use, size=9)
+    pdf.set_xy(14, 282)
+    pdf.cell(182, 5, text=f"天賦能量圖譜 · 個人分析報告 ({total_pages} / {total_pages})", align="C")
+
+    out = pdf.output()
+    return out.encode("latin-1") if isinstance(out, str) else bytes(out)
+
+# --- 截圖快取函式 ---
+@st.cache_data(show_spinner=False)
+def generate_result_image(uname, p_short, d_p, b_p, t_p, s_p, duration_text="", speed_label=""):
+    """生成包含所有資訊的結果圖片"""
+    fig_img, axes = plt.subplots(2, 1, figsize=(10, 14), 
+                                  gridspec_kw={'height_ratios': [1.8, 8]},
+                                  facecolor='#0f172a')
     
-    # 詳細分析
-    pdf.ln(10)
-    pdf.set_font(font_to_use, size=14)
-    pdf.cell(200, 10, txt="天賦詳細分析", ln=True)
+    # 上半部：資訊區
+    ax_info = axes[0]
+    ax_info.set_facecolor('#0f172a')
+    ax_info.axis('off')
+    ax_info.set_xlim(0, 10)
+    ax_info.set_ylim(0, 3)
     
-    pdf.set_font(font_to_use, size=12)
-    # 使用 multi_cell 處理長文字換行
-    pdf.multi_cell(0, 10, txt=f"核心能量：{profile_data['freq']}")
-    pdf.multi_cell(0, 10, txt=f"財富之流：{profile_data['wealth_flow']}")
-    pdf.multi_cell(0, 10, txt=f"團隊角色：{profile_data['team_role']}")
-    pdf.ln(5)
-    pdf.multi_cell(0, 10, txt=f"優勢：{profile_data['strength']}")
-    pdf.multi_cell(0, 10, txt=f"盲點：{profile_data['blindspot']}")
-    pdf.ln(5)
-    pdf.multi_cell(0, 10, txt=f"成功方程式：{profile_data['success']}")
-    pdf.multi_cell(0, 10, txt=f"失敗方程式：{profile_data['failure']}")
+    # 姓名
+    ax_info.text(0.3, 2.5, '姓名：', fontsize=16, color='#94a3b8',
+                 fontfamily=CN_FONT_NAME, fontweight='bold', va='center')
+    ax_info.add_patch(plt.Rectangle((1.8, 2.25), 3, 0.55, facecolor='#334155', 
+                                     edgecolor='none', transform=ax_info.transData))
+    ax_info.text(2.0, 2.5, uname, fontsize=16, color='#60a5fa',
+                 fontfamily=CN_FONT_NAME, va='center')
     
-    return bytes(pdf.output(dest="S"))
+    # 主要類別
+    ax_info.text(0.3, 1.8, '主要類別：', fontsize=16, color='#94a3b8',
+                 fontfamily=CN_FONT_NAME, fontweight='bold', va='center')
+    ax_info.add_patch(plt.Rectangle((2.5, 1.55), 2.5, 0.55, facecolor='#334155',
+                                     edgecolor='none', transform=ax_info.transData))
+    ax_info.text(2.7, 1.8, p_short, fontsize=16, color='#60a5fa',
+                 fontfamily=CN_FONT_NAME, va='center')
+
+    # 右上：作答耗時 & 決策風格
+    if duration_text:
+        ax_info.text(5.4, 2.5, '作答耗時：', fontsize=14, color='#94a3b8',
+                     fontfamily=CN_FONT_NAME, fontweight='bold', va='center')
+        ax_info.add_patch(plt.Rectangle((7.3, 2.25), 2.4, 0.55, facecolor='#334155',
+                                         edgecolor='none', transform=ax_info.transData))
+        ax_info.text(7.45, 2.5, duration_text, fontsize=14, color='#e2e8f0',
+                     fontfamily=CN_FONT_NAME, va='center')
+    if speed_label:
+        ax_info.text(5.4, 1.8, '決策風格：', fontsize=14, color='#94a3b8',
+                     fontfamily=CN_FONT_NAME, fontweight='bold', va='center')
+        ax_info.add_patch(plt.Rectangle((7.3, 1.55), 2.4, 0.55, facecolor='#334155',
+                                         edgecolor='none', transform=ax_info.transData))
+        ax_info.text(7.45, 1.8, speed_label, fontsize=14, color='#fbbf24',
+                     fontfamily=CN_FONT_NAME, va='center')
+    
+    # 標題列
+    ax_info.add_patch(plt.Rectangle((0, 0.8), 10, 0.6, facecolor='#1e3a8a',
+                                     edgecolor='none', transform=ax_info.transData))
+    ax_info.text(5, 1.1, '我的天賦能量圖譜', fontsize=20, color='white',
+                 fontfamily=CN_FONT_NAME, fontweight='bold',
+                 ha='center', va='center')
+    
+    # 能量百分比列
+    ax_info.add_patch(plt.Rectangle((0, 0.2), 10, 0.55, facecolor='#1e293b',
+                                     edgecolor='none', transform=ax_info.transData))
+    energy_labels = [
+        (1.25, f'發電機：{d_p}%', '#fbbf24'),
+        (3.75, f'火焰：{b_p}%', '#f87171'),
+        (6.25, f'節奏：{t_p}%', '#a78bfa'),
+        (8.75, f'鋼鐵：{s_p}%', '#60a5fa'),
+    ]
+    for ex, etxt, ecol in energy_labels:
+        ax_info.text(ex, 0.47, etxt, fontsize=13, color=ecol,
+                     fontfamily=CN_FONT_NAME, fontweight='bold', ha='center', va='center')
+    
+    # 下半部：雷達圖
+    ax_radar = axes[1]
+    ax_radar.set_facecolor('#0f172a')
+    
+    # 用極座標重繪雷達圖 (八角色)
+    ax_radar.axis('off')
+    radar_ax = cast(PolarAxes, fig_img.add_axes((0.1, 0.05, 0.8, 0.6), polar=True, facecolor='#0f172a'))
+    radar_ax.set_theta_zero_location('N')   # 0度在上方
+    radar_ax.set_theta_direction(-1)         # 順時針
+    
+    angles = np.linspace(0, 2 * np.pi, 8, endpoint=False).tolist()
+    r_data = [
+        d_p, (d_p + b_p)/2, b_p, (b_p + t_p)/2,
+        t_p, (t_p + s_p)/2, s_p, (s_p + d_p)/2
+    ]
+    angles += angles[:1]
+    r_data += r_data[:1]
+    
+    radar_labels = ['創作者', '明星', '支持者', '媒合者', '商人', '積蓄者', '地主', '技師']
+    
+    max_v = max(r_data) * 1.2 if max(r_data) > 0 else 10
+    
+    # 網格
+    for lvl in [0.2, 0.4, 0.6, 0.8, 1.0]:
+        grid_r = [max_v * lvl] * 9
+        grid_a = angles
+        radar_ax.plot(grid_a, grid_r, '-', color='#94a3b8', linewidth=0.8)
+    
+    # 放射線
+    for a in angles[:-1]:
+        radar_ax.plot([a, a], [0, max_v], '--', color='#94a3b8', linewidth=0.8)
+    
+    # 數據
+    radar_ax.fill(angles, r_data, color='#2563eb', alpha=0.15)
+    radar_ax.plot(angles, r_data, color='#2563eb', linewidth=2.5)
+    radar_ax.scatter(angles[:-1], r_data[:-1], color='#fbbf24', s=60, zorder=5)
+    
+    # 外圍黃色圓點
+    for a in angles[:-1]:
+        radar_ax.scatter([a], [max_v * 1.02], color='#fbbf24', s=50, zorder=5)
+    
+    radar_ax.set_ylim(0, max_v * 1.1)
+    radar_ax.set_xticks(angles[:-1])
+    radar_ax.set_xticklabels(radar_labels, fontsize=12, color='#e2e8f0',
+                             fontfamily=CN_FONT_NAME, fontweight='bold')
+    radar_ax.set_yticklabels([])
+    radar_ax.spines['polar'].set_visible(False)
+    radar_ax.grid(False)
+    
+    # 四大能量標籤 (順時針: 上=發電機, 右=火焰, 下=節奏, 左=鋼鐵)
+    radar_ax.text(0, max_v * 0.55, '發電機', fontsize=11, color='#fbbf24',
+                  ha='center', va='center', fontfamily=CN_FONT_NAME, fontweight='bold')
+    radar_ax.text(np.pi/2, max_v * 0.55, '火焰', fontsize=11, color='#f87171',
+                  ha='center', va='center', fontfamily=CN_FONT_NAME, fontweight='bold')
+    radar_ax.text(np.pi, max_v * 0.55, '節奏', fontsize=11, color='#a78bfa',
+                  ha='center', va='center', fontfamily=CN_FONT_NAME, fontweight='bold')
+    radar_ax.text(3*np.pi/2, max_v * 0.55, '鋼鐵', fontsize=11, color='#60a5fa',
+                  ha='center', va='center', fontfamily=CN_FONT_NAME, fontweight='bold')
+    # 內傾/外傾
+    radar_ax.text(np.pi * 1.25, max_v * 0.35, '內傾', fontsize=10, color='#94a3b8',
+                  ha='center', va='center', fontfamily=CN_FONT_NAME)
+    radar_ax.text(np.pi * 0.75, max_v * 0.35, '外傾', fontsize=10, color='#94a3b8',
+                  ha='center', va='center', fontfamily=CN_FONT_NAME)
+    
+    plt.subplots_adjust(hspace=0.05)
+    
+    buf = io.BytesIO()
+    fig_img.savefig(buf, format='png', dpi=150, bbox_inches='tight',
+                    facecolor='#0f172a', edgecolor='none')
+    buf.seek(0)
+    plt.close(fig_img)
+    return buf.getvalue()
 
 # 1. 設置頁面配置
-st.set_page_config(page_title="Talent Dynamics 天賦評測系統", page_icon="📈", layout="centered")
+st.set_page_config(page_title="天賦能量圖譜", page_icon="📈", layout="centered")
 
 # 2. 自定義樣式
 st.markdown("""
@@ -132,9 +1039,8 @@ st.markdown("""
         color: #f8fafc !important;
         font-family: "Microsoft JhengHei", "Noto Sans TC", sans-serif;
     }
-    p, label, div {
-        color: #e2e8f0; /* Slate 200 */
-        font-size: 1.1rem;
+    .stMarkdown p {
+        font-size: 1.05rem;
     }
     .stWarning {
         color: #fca5a5 !important;
@@ -145,34 +1051,13 @@ st.markdown("""
         background-image: linear-gradient(to right, #3b82f6 0%, #8b5cf6 100%);
     }
 
-    /* 卡片式選項 (Dark Mode) */
-    div[role="radiogroup"] > label {
-        background-color: #1e293b; /* Slate 800 */
-        padding: 15px 20px;
-        border-radius: 12px;
-        margin-bottom: 12px;
-        border: 1px solid #334155; /* Slate 700 */
-        box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.3);
-        transition: all 0.2s ease;
-        color: #f8fafc;
-    }
-    div[role="radiogroup"] > label:hover {
-        background-color: #334155; /* Slate 700 */
-        transform: translateY(-2px);
-        border-color: #64748b;
-        box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.4);
-    }
-    div[role="radiogroup"] > label p {
-        color: #f8fafc; /* Ensure option text is white */
-    }
-
     /* 問題容器 */
     .q-container {
         background-color: #1e293b;
         padding: 30px;
         border-radius: 16px;
         border: 1px solid #334155;
-        border-bottom: 4px solid #3b82f6; # Blue 500
+        border-bottom: 4px solid #3b82f6; /* Blue 500 */
         box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.3);
         margin-bottom: 30px;
     }
@@ -208,7 +1093,6 @@ st.markdown("""
         flex: 1 1 20%; /* 每行大約 4-5 個 */
         min-width: 100px;
         text-align: center;
-    }
         font-size: 1.4em;
         font-weight: bold;
         color: #cbd5e1;
@@ -217,36 +1101,55 @@ st.markdown("""
     }
     .stat-item:last-child { border-right: none; }
 
-    /* 詳細資訊卡片 */
-    .card-detail {
-        background-color: #1e293b;
-        padding: 24px;
-        border-radius: 16px;
-        border: 1px solid #334155;
-        margin-bottom: 20px;
-        box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.3);
-    }
-    .card-title {
-        font-size: 1.3em;
-        font-weight: bold;
-        margin-bottom: 12px;
-        color: #e2e8f0;
-        border-bottom: 2px solid #334155;
-        padding-bottom: 8px;
-    }
-    
-    /* 按鈕樣式 (更顯眼) */
-    .stButton > button {
+    /* 按鈕樣式：區分 primary (主行動/已選) 與 secondary (選項卡片/次要) */
+    .stButton > button[data-testid="stBaseButton-primary"],
+    .stButton > button[kind="primary"],
+    .stFormSubmitButton > button,
+    .stDownloadButton > button {
         background-color: #3b82f6 !important; /* Blue 500 */
         color: white !important;
-        border-radius: 8px;
-        padding: 0.5rem 1rem;
-        border: none;
+        border-radius: 10px;
+        padding: 0.75rem 1.2rem;
+        border: 1px solid #60a5fa !important;
         font-weight: bold;
-        transition: background-color 0.2s;
+        transition: all 0.2s ease;
     }
-    .stButton > button:hover {
+    .stButton > button[data-testid="stBaseButton-primary"]:hover,
+    .stButton > button[kind="primary"]:hover,
+    .stFormSubmitButton > button:hover,
+    .stDownloadButton > button:hover {
         background-color: #2563eb !important; /* Blue 600 */
+    }
+    .stButton > button[data-testid="stBaseButton-secondary"],
+    .stButton > button[kind="secondary"] {
+        background-color: #1e293b !important; /* Slate 800 */
+        color: #f8fafc !important;
+        border-radius: 10px;
+        padding: 0.8rem 1.2rem;
+        border: 1px solid #334155 !important;
+        font-weight: 500;
+        transition: all 0.2s ease;
+    }
+    .stButton > button[data-testid="stBaseButton-secondary"]:hover,
+    .stButton > button[kind="secondary"]:hover {
+        background-color: #334155 !important; /* Slate 700 */
+        border-color: #3b82f6 !important;
+        transform: translateY(-1px);
+    }
+    /* 測驗選項按鈕：純文字靠左對齊，操作按鈕維持置中 */
+    div[class*="st-key-opt_"] button,
+    div[class*="st-key-opt_"] button > div,
+    div[class*="st-key-opt_"] button span {
+        justify-content: flex-start !important;
+        text-align: left !important;
+    }
+    div[class*="st-key-opt_"] button {
+        padding-left: 1.4rem !important;
+    }
+    div[class*="st-key-opt_"] button [data-testid="stMarkdownContainer"],
+    div[class*="st-key-opt_"] button p {
+        width: 100% !important;
+        text-align: left !important;
     }
 
     /* 專業天賦報告卡佈局 */
@@ -345,62 +1248,73 @@ st.markdown("""
         font-size: 20px;
         color: #e2e8f0;
     }
-    .back-button-footer {
-        align-self: flex-end;
-        background-color: #3b82f6;
-        color: white;
-        padding: 5px 15px;
-        border-radius: 5px;
-        font-size: 16px;
-        margin-top: auto;
+
+    /* st.code 深色適應 (避免白底白字) */
+    [data-testid="stCode"],
+    [data-testid="stCode"] pre,
+    [data-testid="stCode"] code {
+        background-color: #1e293b !important;
+        color: #e2e8f0 !important;
+    }
+    [data-testid="stCode"] {
+        border: 1px solid #334155 !important;
+        border-radius: 10px !important;
     }
 
     /* 手機適應 */
     @media (max-width: 768px) {
         .report-card { flex-direction: column; }
+        .result-stats {
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 12px;
+        }
+        .stat-item {
+            width: 100%;
+            border-right: none;
+            font-size: 1.15em;
+        }
+        .profile-name-main { font-size: 32px; }
+        .content-label { font-size: 18px; }
+        .content-value { font-size: 16px; }
     }
 </style>
 """, unsafe_allow_html=True)
 
-# 3. 定義模型與完整 26 題庫 (加入 Emoji)
-questions = [
-    {"id": 1, "q": "朋友覺得你比較像哪一種人？", "opts": {"鬼點子特別多": "D", "很好聊、好相處": "B", "做亊很謹慎小心": "T", "很注重細節流程": "S"}},
+# 3. 定義模型與完整 25 題庫 (加入 Emoji)
+questions: list[QuestionItem] = [
+    {"id": 1, "q": "朋友覺得你比較像哪一種人？", "opts": {"鬼點子特別多": "D", "很好聊、好相處": "B", "很穩、很能感受現場氣氛": "T", "很注重細節流程": "S"}},
     {"id": 2, "q": "你希望給別人的印象是？", "opts": {"很有影響力、有人緣": "B", "很穩重、值得託付": "T", "很特別、跟別人不一樣": "D", "很專業、不出錯": "S"}}, 
     {"id": 3, "q": "哪種狀況讓你覺得最爽？", "opts": {"事情都在掌握之中，沒意外": "S", "想到一個超棒的新點子": "D", "被大家喜歡和稱讚": "B", "感覺到自己抓對了時機點": "T"}},
     {"id": 4, "q": "當一個專案剛開始，你最想搶著做什麼？", "opts": {"畫大餅、定方向": "D", "找人聊、喬事情": "B", "盯進度、顧好大家": "T", "訂SOP、建立規則": "S"}},
-    {"id": 5, "q": "在聚會場合中，通常你是？", "opts": {"一直丟出新話題的人": "D", "負責炒熱氣氛的人": "B", "在旁邊冷靜觀察的人": "S", "安靜聽大家說話的人": "T"}},
+    {"id": 5, "q": "在聚會場合中，通常你是？", "opts": {"一直丟出奇思妙想、新話題的人": "D", "到處找人聊天、炒熱氣氛的人": "B", "幫忙處理訂位、點餐、分帳的人": "S", "冷靜觀察全場，總能抓對時機接話或轉場的人": "T"}},
     {"id": 6, "q": "當計畫趕不上變化，場面一片混亂時，你會...？", "opts": {"先暫停動作，釐清數據跟流程哪裡出錯！": "S", "山不轉路轉，立馬想個新招來應對！": "D", "先找人討論，大家一起想辦法我不孤單！": "B", "先停下來看清局勢，慢慢來比較快！": "T"}},
-    {"id": 7, "q": "你的朋友可能會抱怨你什麼？", "opts": {"太害羞、不愛說話": "S", "總是三分鐘熱度": "D", "想太多、猶豫不決": "T", "太急躁、沒耐心聽細節": "B"}},
+    {"id": 7, "q": "你的朋友可能會抱怨你什麼？", "opts": {"太害羞、不愛說話": "S", "總是三分鐘熱度": "D", "想太多、猶豫不決": "T", "太愛聊天、講話常離題": "B"}},
     {"id": 8, "q": "要做重大決定時，你通常會？", "opts": {"問朋友意見": "B", "看大環境或別人都怎麼做": "T", "列優缺點分析表": "S", "憑直覺衝了": "D"}},
-    {"id": 9, "q": "你最怕別人覺得你是？", "opts": {"老古板、不知變通": "D", "魯莽、沒大腦": "T", "難搞、沒人緣": "B", "兩光、一直出包": "S"}},
+    {"id": 9, "q": "你最怕別人覺得你是？", "opts": {"一成不變、沒創意": "D", "急性子、沒看清局勢就亂衝": "T", "難搞、沒人緣": "B", "粗心大意、做事沒章法": "S"}},
     {"id": 10, "q": "如果要創業，你對哪種生意有興趣？", "opts": {"買低賣高的貿易生意": "T", "有標準流程的連鎖加盟": "S", "改變世界的新創公司": "D", "可以一直接觸人群的服務業": "B"}},
-    {"id": 11, "q": "專案中，你最不想做哪件事？", "opts": {"想策略 (太累了)": "D", "顧團隊 (太煩了)": "T", "寫系統 (太無聊)": "S", "去應酬 (太累人)": "B"}},
-    {"id": 12, "q": "團隊裡你是什麼角色？", "opts": {"數據分析師 (看數據說話)": "S", "點子王 (負責想Idea)": "D", "公關發言人 (負責對外講話)": "B", "神隊友 (負責把事情落地)": "T"}},
-    {"id": 13, "q": "你最不擅長什麼？", "opts": {"跟陌生人裝熟": "B", "跟人家殺價": "T", "從零開始想新東西": "D", "重複做一樣的事": "S"}},
-    {"id": 14, "q": "你覺得你最強的能力是？", "opts": {"把複雜的事情標準化": "S", "把不同的人連結在一起": "B", "很會察言觀色、抓時機": "T", "無中生有的創造力": "D"}},
-    {"id": 15, "q": "團隊發生什麼事會讓你最崩潰？", "opts": {"大家吵架、氣氛很僵": "B", "做事沒規矩、亂七八糟": "S", "一成不變、毫無進展": "D", "沒有明確的指令或目標": "T"}},
-    {"id": 16, "q": "你最討厭遇到什麼？", "opts": {"突然跑來的不速之客": "S", "每天做一樣的例行公事": "D", "不知變通的老頑固": "B", "混亂、不知道下一步怎麼辦": "T"}},
-    {"id": 17, "q": "你覺得自己天生自帶的「外掛」是什麼？", "opts": {"超強邏輯與整理術，再亂都能理出頭緒": "S", "源源不絕的創意，大腦停不下來": "D", "超強感染力，能瞬間跟陌生人變熟": "B", "超準的直覺，總能感覺到苗頭對不對": "T"}},
-    {"id": 18, "q": "你覺得自己做什麼最弱？", "opts": {"建立一套系統": "S", "看清市場趨勢": "T", "想新點子": "D", "跟人打交道": "B"}},
+    {"id": 11, "q": "如果專案裡你只能負責一件事，你選？", "opts": {"構思策略與方向": "D", "顧好進度與團隊節奏": "T", "把細節管好、訂出固定流程": "S", "對外溝通、談合作": "B"}},
+    {"id": 12, "q": "團隊裡你是什麼角色？", "opts": {"細節把關者 (看數據與流程)": "S", "點子王 (負責想Idea)": "D", "公關發言人 (負責對外講話)": "B", "控場協調者 (盯進度、抓時機)": "T"}},
+    {"id": 13, "q": "別人最常找你幫什麼忙？", "opts": {"幫忙介紹人脈": "B", "幫忙判斷時機、給實際建議": "T", "幫忙想點子": "D", "幫忙整理資料、檢查細節": "S"}},
+    {"id": 14, "q": "你覺得你最強的能力是？", "opts": {"把複雜的事情標準化": "S", "把不同的人連結在一起": "B", "感受現場、抓準時機": "T", "無中生有的創造力": "D"}},
+    {"id": 15, "q": "團隊發生什麼事會讓你最崩潰？", "opts": {"大家吵架、氣氛很僵": "B", "做事沒規矩、亂七八糟": "S", "一成不變、毫無進展": "D", "被逼著倉促決定、沒時間消化": "T"}},
+    {"id": 16, "q": "你最討厭遇到什麼？", "opts": {"突然跑來的不速之客": "S", "每天做一樣的例行公事": "D", "冷場、沒人理你": "B", "還沒準備好就被推上場": "T"}},
+    {"id": 17, "q": "你覺得自己天生自帶的「外掛」是什麼？", "opts": {"超強邏輯與整理術，再亂都能理出頭緒": "S", "源源不絕的創意，大腦停不下來": "D", "超強感染力，能瞬間跟陌生人變熟": "B", "敏銳的感受力，總能察覺苗頭對不對": "T"}},
+    # 反向題：用「對立能量」計分（同 Q22）：D↔T、B↔S
+    {"id": 18, "q": "你覺得自己做什麼最弱？", "opts": {"把事情整理出固定流程": "B", "看清市場趨勢": "D", "想新點子": "T", "跟人打交道": "S"}},
     {"id": 19, "q": "什麼事情讓你最有成就感？", "opts": {"當我把複雜流程整理得井井有條時": "S", "當我想出別人想不到的新點子時": "D", "當我搞定這世界上最難搞的人時": "B", "當我精準預測到下一步會發生什麼時": "T"}},
     {"id": 20, "q": "你最受不了哪種人？", "opts": {"做事隨便、沒邏輯的人": "S", "腦袋僵化、講不聽的人": "D", "冷漠、不理人的人": "B", "一直催我、給壓力的人": "T"}},
     {"id": 21, "q": "在團隊或朋友圈中，大家公認你是...？", "opts": {"行走的百科全書，找資料問你就對了": "S", "天馬行空的夢想家，總有新奇想法": "D", "團隊的開心果，有你在就不冷場": "B", "最穩定的靠山，交給你就是安心": "T"}},
     {"id": 22, "q": "朋友絕對「不會」用哪個詞來形容你？", "opts": {"很嚴謹、做事一板一眼": "B", "很嗨、人來瘋": "S", "很穩重、按部就班": "D", "很有創意、鬼點子很多": "T"}},
-    {"id": 23, "q": "你最擅長？", "opts": {"跟人相處": "B", "找機會": "T", "建系統": "S", "搞創新": "D"}},
-    {"id": 24, "q": "當一切都不順利時，你通常會告訴自己？", "opts": {"冷靜下來，找出哪裡出錯修正就好！": "S", "換個方法試試看，一定有别的路！": "D", "沒關係，找大家一起幫忙就能過關！": "B", "只要撐下去，情況一定會好轉的！": "T"}},
-    {"id": 25, "q": "專案結束後，你最享受什麼？", "opts": {"開慶功宴": "B", "感謝大家": "T", "整理結案報告": "S", "馬上開始下一個新專案": "D"}}
+    {"id": 23, "q": "你最擅長？", "opts": {"跟人相處": "B", "抓對時機": "T", "整理流程": "S", "想新點子": "D"}},
+    {"id": 24, "q": "當一切都不順利時，你通常會告訴自己？", "opts": {"冷靜下來，找出哪裡出錯修正就好！": "S", "換個方法試試看，一定有別的路！": "D", "沒關係，找大家一起幫忙就能過關！": "B", "只要撐下去，情況一定會好轉的！": "T"}},
+    {"id": 25, "q": "專案結束後，你最享受什麼？", "opts": {"開慶功宴": "B", "看到努力真的落地、獲得實際回饋": "T", "看到成果數據與資料都清楚歸檔": "S", "馬上開始下一個新專案": "D"}}
 ]
-energy_theory = {
-    "D": {"name": "發電機 (Dynamo)", "season": "🌱 春天", "question": "是什麼? (What)", "color": "#fbbf24", "desc": "擅長『創意』", "dir": "🧠 發想 (Ideation)", "element": "🌲 木 (Wood)"},
-    "B": {"name": "火焰 (Blaze)", "season": "☀️ 夏天", "question": "是誰? (Who)", "color": "#f87171", "desc": "擅長『人際』", "dir": "👥 人 (People)", "element": "🔥 火 (Fire)"},
-    "T": {"name": "節奏 (Tempo)", "season": "🍂 秋天", "question": "何時? (When)", "color": "#a78bfa", "desc": "擅長『感知』", "dir": "🤔 思考 (Thinking)", "element": "⛰️ 土 (Earth)"},
-    "S": {"name": "鋼鐵 (Steel)", "season": "❄️ 冬天", "question": "怎麼作? (How)", "color": "#60a5fa", "desc": "擅長『細節』", "dir": "📁 事 (Things)", "element": "⛓️ 金 (Metal)"}
-}
 
 profile_details = {
     "創作者 (Creator)": {
         "freq": "發電機", "color": "#fbbf24",
-        "thinking": "直覺", "action": "外傾",
+        "thinking": "直覺", "action": "內傾/外傾",
         "best_role": "最佳產品開發者",
         "dev_area": "創意開發、產品設計、專案發想、目標設定",
         "wealth_flow": "創造更好的產品",
@@ -432,13 +1346,13 @@ profile_details = {
     },
     "支持者 (Supporter)": {
         "freq": "火焰", "color": "#f87171",
-        "thinking": "直覺", "action": "外傾",
+        "thinking": "直覺/感官", "action": "外傾",
         "best_role": "最佳團隊領導者",
         "dev_area": "團隊建立、激勵管理、客戶關係、溝通協調",
         "wealth_flow": "領導團隊",
         "team_role": "把團隊組織起來、跟人互動、激勵、溝通。",
         "desc": "你喜歡跟人相處，但也非常容易分心。你的成功在於領導並解決『誰』的問題。",
-        "strength": "重視關係、很能為人建立信心、善於領導於跟隨、高忠誠。",
+        "strength": "重視關係、很能為人建立信心、善於領導與跟隨、高忠誠。",
         "blindspot": "對數字或細節沒有耐心，且通常一獨處就坐立不安。他們容易分心、喜歡閒聊。",
         "success": "找到一個能認同的構想去發揮，建立團隊忠誠度，將創意及計算問題交由他人，只負責領導團隊就會勝出。",
         "failure": "需要找到可以發光發熱的空間，如果沒有將會一直停滯不前。",
@@ -496,7 +1410,7 @@ profile_details = {
     },
     "地主 (Lord)": {
         "freq": "鋼鐵", "color": "#60a5fa",
-        "thinking": "感官", "action": "內傾",
+        "thinking": "直覺/感官", "action": "內傾",
         "best_role": "最佳現金流管理者",
         "dev_area": "資料分析、成本控制、系統管理、資產監控",
         "wealth_flow": "掌控現金流資產",
@@ -535,6 +1449,24 @@ if 'step' not in st.session_state:
     st.session_state.step = 0
 if 'uname' not in st.session_state:
     st.session_state.uname = ""
+if 'uemail' not in st.session_state:
+    st.session_state.uemail = ""
+if 'start_time' not in st.session_state:
+    st.session_state.start_time = None
+if 'duration_sec' not in st.session_state:
+    st.session_state.duration_sec = None
+
+# 網址 ?rid= 自動還原（防止按 F5 重整遺失結果）
+if st.session_state.uname == "" and "rid" in st.query_params:
+    _restored = load_result_by_rid(st.query_params["rid"])
+    if _restored:
+        st.session_state.uname = _restored["uname"]
+        st.session_state.uemail = _restored["uemail"]
+        st.session_state.responses = _restored["responses"]
+        st.session_state.duration_sec = _restored["duration_sec"]
+        st.session_state.step = len(questions)
+        st.session_state.logged = True
+        st.session_state.balloons_shown = True
 
 # 5. 邏輯處理
 def calculate_scores():
@@ -544,16 +1476,342 @@ def calculate_scores():
             scores[energy] += 1
     return scores
 
-# 6. 介面渲染
+
+def _fmt_duration(sec):
+    mins, secs = divmod(int(round(sec)), 60)
+    return f"{mins} 分 {secs} 秒" if mins > 0 else f"{secs} 秒"
+
+
+def render_admin_dashboard():
+    """開發者後台：瀏覽所有受測者逐題作答、下載完整 4 頁 PDF、題庫健檢"""
+    hdr_col1, hdr_col2 = st.columns([4, 1])
+    with hdr_col1:
+        st.title("🛠️ 開發者後台")
+        st.caption("測驗數據總覽・受測者逐題作答・完整 4 頁 PDF 報告・題庫健檢分析")
+    with hdr_col2:
+        st.markdown("<br>", unsafe_allow_html=True)
+        if st.button("返回測驗首頁", use_container_width=True):
+            st.query_params.clear()
+            st.rerun()
+
+    # Google 試算表雲端同步狀態列
+    gs_cfg = _get_gsheet_config()
+    if gs_cfg is None:
+        st.info("🟡 **儲存模式：本機 CSV**（尚未在 `secrets.toml` 設定 Google 試算表；部署至 Streamlit Cloud 前填妥即可自動啟用雲端永久保存）")
+    else:
+        ws_obj, gs_err = _open_gsheet_worksheet()
+        if ws_obj is None or gs_err:
+            st.error(f"🔴 **Google 試算表連線異常**：{gs_err}")
+        else:
+            cloud_recs = _fetch_gsheet_records_cached(gs_cfg[0], gs_cfg[1])
+            cloud_keys = {_record_dedup_key(r) for r in cloud_recs}
+            unsynced_cnt = sum(1 for r in _load_local_csv_records() if _record_dedup_key(r) not in cloud_keys)
+
+            gs_c1, gs_c2, gs_c3 = st.columns([3.2, 1, 1.3])
+            with gs_c1:
+                st.success(f"🟢 **雲端永久同步已啟用**：已連線 Google 試算表「{gs_cfg[1]}」（雲端目前 {len(cloud_recs)} 筆）")
+            with gs_c2:
+                if st.button("🔄 重新抓取雲端", use_container_width=True):
+                    _fetch_gsheet_records_cached.clear()
+                    st.rerun()
+            with gs_c3:
+                if unsynced_cnt > 0:
+                    if st.button(f"☁️ 補傳本機 {unsynced_cnt} 筆上雲端", use_container_width=True):
+                        added, s_err = sync_local_records_to_gsheet()
+                        if s_err:
+                            st.error(f"補傳失敗：{s_err}")
+                        else:
+                            st.toast(f"已將 {added} 筆本機紀錄同步至 Google 試算表！")
+                            st.rerun()
+
+    records = load_all_records()
+    if not records:
+        st.info("目前尚無測驗紀錄。")
+        return
+
+    # 頂部 KPI
+    total_cnt = len(records)
+    high_cnt = sum(1 for r in records if (r.get("Consistency") or "").startswith("高"))
+    valid_durs = []
+    profile_counts = {}
+    for r in records:
+        raw_d = (r.get("DurationSec") or "").strip()
+        if raw_d:
+            try:
+                dv = float(raw_d)
+                if dv > 0:
+                    valid_durs.append(dv)
+            except ValueError:
+                pass
+        pf = (r.get("FinalProfile") or "未知").strip() or "未知"
+        profile_counts[pf] = profile_counts.get(pf, 0) + 1
+
+    avg_dur_txt = _fmt_duration(sum(valid_durs) / len(valid_durs)) if valid_durs else "尚無計時"
+    top_profile = max(profile_counts.items(), key=lambda x: x[1])[0].split(" ")[0]
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("總測驗人數", f"{total_cnt} 人")
+    k2.metric("高可信度比例", f"{round(high_cnt / total_cnt * 100)}%", f"{high_cnt}/{total_cnt} 筆")
+    k3.metric("平均作答時間", avg_dur_txt, f"{len(valid_durs)} 筆有效計時")
+    k4.metric("最常見天賦", top_profile, f"{profile_counts[max(profile_counts, key=lambda k: profile_counts[k])]} 人")
+
+    st.markdown("---")
+    tab_records, tab_audit = st.tabs(["📋 受測者明細與報告", "📊 題庫健檢與耗時統計"])
+
+    energy_names = {"D": "D 發電機", "B": "B 火焰", "T": "T 節奏", "S": "S 鋼鐵"}
+    opp_map = {"D": "T", "T": "D", "B": "S", "S": "B"}
+
+    with tab_records:
+        summary_rows = [
+            {
+                "時間": r.get("Timestamp", ""),
+                "姓名": r.get("Name", ""),
+                "Email": r.get("Email", ""),
+                "天賦角色": r.get("FinalProfile", ""),
+                "D%": r.get("Dynamo%", ""),
+                "B%": r.get("Blaze%", ""),
+                "T%": r.get("Tempo%", ""),
+                "S%": r.get("Steel%", ""),
+                "耗時(秒)": r.get("DurationSec", ""),
+                "一致性": r.get("Consistency", ""),
+                "RecordID": r.get("RecordID", ""),
+            }
+            for r in reversed(records)
+        ]
+        st.dataframe(summary_rows, use_container_width=True, hide_index=True)
+
+        st.download_button(
+            label="📥 下載完整測驗紀錄 CSV（合併雲端＋本機）",
+            data=records_to_csv_bytes(records),
+            file_name=f"results_log_{datetime.now().strftime('%Y%m%d')}.csv",
+            mime="text/csv",
+        )
+
+        st.markdown("---")
+        st.subheader("🔎 查看單一受測者完整報告與逐題作答")
+
+        rev_records = list(reversed(records))
+        options = [
+            f"{i + 1}. {r.get('Timestamp', '')}｜{r.get('Name', '')} — {r.get('FinalProfile', '')}"
+            for i, r in enumerate(rev_records)
+        ]
+        sel_idx = st.selectbox("選擇受測者（最新排最前）：", range(len(options)), format_func=lambda i: options[i])
+        rec = rev_records[sel_idx]
+
+        r_name = rec.get("Name", "") or "受測者"
+        r_email = rec.get("Email", "") or "未填寫"
+        r_profile = rec.get("FinalProfile", "")
+        r_rid = rec.get("RecordID", "")
+        r_responses = {i: (rec.get(f"Q{i}") or "").strip() for i in range(1, 26)}
+        r_scores = {k: sum(1 for v in r_responses.values() if v == k) for k in ("D", "B", "T", "S")}
+        r_total = sum(r_scores.values()) or 1
+        d_p = round(r_scores["D"] / r_total * 100)
+        b_p = round(r_scores["B"] / r_total * 100)
+        t_p = round(r_scores["T"] / r_total * 100)
+        s_p = round(r_scores["S"] / r_total * 100)
+
+        try:
+            r_dur_sec = float((rec.get("DurationSec") or "").strip())
+        except ValueError:
+            r_dur_sec = 0.0
+        r_dur_txt = _fmt_duration(r_dur_sec) if r_dur_sec > 0 else "未記錄"
+        r_speed_emoji, r_speed_label, _ = get_speed_style(r_dur_sec) if r_dur_sec > 0 else ("", "", "")
+
+        _, c_badge, c_flags = evaluate_consistency(r_responses, r_scores)
+        flag_str = "；".join(c_flags) if c_flags else "無異常"
+
+        st.markdown(
+            f"- **姓名**：{r_name}　｜　**Email**：{r_email}　｜　**天賦角色**：`{r_profile}`\n"
+            f"- **四大能量**：發電機 `{d_p}%` ({r_scores['D']}題) / 火焰 `{b_p}%` ({r_scores['B']}題) / 節奏 `{t_p}%` ({r_scores['T']}題) / 鋼鐵 `{s_p}%` ({r_scores['S']}題)\n"
+            f"- **作答耗時**：{r_dur_txt}" + (f"（{r_speed_emoji} {r_speed_label}）" if r_speed_label else "") + "\n"
+            f"- **一致性檢查**：{c_badge}（{flag_str}）\n"
+            + (f"- **前台結果頁連結**：[/?rid={r_rid}](/?rid={r_rid})" if r_rid else "")
+        )
+
+        # 產生該受測者的 4 頁完整 PDF（含致富法則）與 PNG 圖卡
+        if r_profile in profile_details:
+            p_data = profile_details[r_profile]
+            p_short = r_profile.split(" ")[0]
+            wi = WEALTH_RULES.get(r_profile, {})
+            strategies = wi.get("strategies", [])
+            safe_fn = sanitize_filename(r_name)
+
+            radar_b = generate_radar_only_image(d_p, b_p, t_p, s_p)
+            pdf_b = create_pdf(
+                r_name,
+                r_profile,
+                p_data,
+                r_scores,
+                r_dur_txt if r_dur_sec > 0 else "",
+                r_speed_label,
+                img_bytes=radar_b,
+                strategies=strategies,
+                wealth_info=wi,
+            )
+            png_b = generate_result_image(
+                r_name,
+                p_short,
+                d_p, b_p, t_p, s_p,
+                r_dur_txt if r_dur_sec > 0 else "",
+                r_speed_label,
+            )
+
+            dc1, dc2 = st.columns(2)
+            with dc1:
+                if pdf_b is not None:
+                    st.download_button(
+                        label="📄 下載完整 4 頁 PDF 報告（含致富法則）",
+                        data=pdf_b,
+                        file_name=f"天賦能量圖譜報告_{safe_fn}.pdf",
+                        mime="application/pdf",
+                        type="primary",
+                        use_container_width=True,
+                        key=f"adm_pdf_{sel_idx}",
+                    )
+                else:
+                    st.warning("目前環境缺少中文字型，無法生成 PDF。")
+            with dc2:
+                st.download_button(
+                    label="📸 下載天賦圖卡 (PNG)",
+                    data=png_b,
+                    file_name=f"天賦能量圖譜_{safe_fn}.png",
+                    mime="image/png",
+                    use_container_width=True,
+                    key=f"adm_png_{sel_idx}",
+                )
+
+        st.markdown("#### 25 題逐題作答明細")
+        detail_rows = []
+        for q in questions:
+            qid = q["id"]
+            ans = r_responses.get(qid, "")
+            note = ""
+            if qid == 18 and ans in opp_map:
+                note = f"反向題（實際最弱：{energy_names[opp_map[ans]]}）"
+            elif qid == 22 and ans in opp_map:
+                note = f"反向題（實際絕不會：{energy_names[opp_map[ans]]}）"
+            elif qid == 23:
+                note = "與 Q18 對立檢查"
+            elif qid in (1, 21):
+                note = "與 Q22 對立檢查"
+
+            detail_rows.append(
+                {
+                    "題號": f"Q{qid}",
+                    "題目": q["q"],
+                    "受測者選擇": get_option_label(q, ans),
+                    "計分屬性": energy_names.get(ans, ans or "—"),
+                    "備註": note,
+                }
+            )
+        st.dataframe(detail_rows, use_container_width=True, hide_index=True)
+
+    with tab_audit:
+        st.subheader("⏱️ 各天賦人數與平均耗時")
+        pf_counts: dict[str, int] = {}
+        pf_durs: dict[str, list[float]] = {}
+        for r in records:
+            pf = (r.get("FinalProfile") or "未知").strip() or "未知"
+            pf_counts[pf] = pf_counts.get(pf, 0) + 1
+            pf_durs.setdefault(pf, [])
+            raw_d = (r.get("DurationSec") or "").strip()
+            if raw_d:
+                try:
+                    dv = float(raw_d)
+                    if dv > 0:
+                        pf_durs[pf].append(dv)
+                except ValueError:
+                    pass
+
+        pf_rows = [
+            {
+                "天賦角色": pf,
+                "人數": cnt,
+                "佔比": f"{round(cnt / total_cnt * 100)}%",
+                "有效計時筆數": len(pf_durs[pf]),
+                "平均耗時": _fmt_duration(sum(pf_durs[pf]) / len(pf_durs[pf])) if pf_durs[pf] else "—",
+            }
+            for pf, cnt in sorted(pf_counts.items(), key=lambda x: -x[1])
+        ]
+        st.dataframe(pf_rows, use_container_width=True, hide_index=True)
+
+        st.markdown("---")
+        st.subheader("🔍 25 題選項分佈與偏斜檢查")
+        st.caption("樣本 ≥ 3 筆時，單一選項佔比 ≥ 60% 會標記「偏斜」；樣本 ≥ 5 筆時，出現 0 次選項會標記「冷門選項」。")
+
+        audit_rows = []
+        flagged_qs = []
+        for q in questions:
+            qid = q["id"]
+            counts = {"D": 0, "B": 0, "T": 0, "S": 0}
+            for r in records:
+                val = (r.get(f"Q{qid}") or "").strip()
+                if val in counts:
+                    counts[val] += 1
+            valid = sum(counts.values())
+            max_cnt = max(counts.values())
+            min_cnt = min(counts.values())
+            max_pct = round(max_cnt / valid * 100) if valid > 0 else 0
+
+            flags = []
+            if valid >= 3 and max_cnt / valid >= 0.6:
+                flags.append("⚠️ 偏斜 (≥60%)")
+            if valid >= 5 and min_cnt == 0:
+                flags.append("⚠️ 含 0 次選項")
+            status = " / ".join(flags) if flags else "✅ 正常"
+            if flags:
+                flagged_qs.append((q, counts, valid, status))
+
+            audit_rows.append(
+                {
+                    "題號": f"Q{qid}",
+                    "題目": q["q"],
+                    "D 發電機": counts["D"],
+                    "B 火焰": counts["B"],
+                    "T 節奏": counts["T"],
+                    "S 鋼鐵": counts["S"],
+                    "有效數": valid,
+                    "最高佔比": f"{max_pct}%",
+                    "狀態": status,
+                }
+            )
+        st.dataframe(audit_rows, use_container_width=True, hide_index=True)
+
+        if flagged_qs:
+            with st.expander(f"🔎 展開檢視被標記的題目（共 {len(flagged_qs)} 題）"):
+                for q, counts, valid, status in flagged_qs:
+                    st.markdown(f"**Q{q['id']}. {q['q']}** — {status}（有效 {valid} 筆）")
+                    for label, val in q["opts"].items():
+                        pct = round(counts[val] / valid * 100) if valid > 0 else 0
+                        st.write(f"- `{val}` {label}：**{counts[val]} 次**（{pct}%）")
+                    st.markdown("")
+
+
+# 6. 介面渲染（若網址帶正確 ?admin=<admin_key> 則進入開發者後台）
+if st.query_params.get("admin") == get_admin_key():
+    render_admin_dashboard()
+    st.stop()
+
 if st.session_state.uname == "":
-    st.title("🏹 Talent Dynamics 天賦原動力")
-    st.info("了解你的自然能量，找到阻力最小的路徑。")
-    # 停用瀏覽器自動完成
-    st.markdown('<style>input[type="text"]{autocomplete:off !important;}</style>', unsafe_allow_html=True)
-    name = st.text_input("請先輸入受測者姓名：", autocomplete="off")
-    if st.button("開始評測 🚀") and name:
-        st.session_state.uname = name
-        st.rerun()
+    st.title("🏹 天賦能量圖譜")
+    st.info("了解你的自然能量，找到阻力最小的路徑。共 25 題情境單選，約 2 分鐘完成。")
+    with st.form("start_form"):
+        name_input = st.text_input("請先輸入受測者姓名：", placeholder="輸入姓名後按 Enter 即可開始")
+        email_input = st.text_input("聯絡 Email（選填）：", placeholder="example@gmail.com")
+        submitted = st.form_submit_button("開始評測 🚀", type="primary", use_container_width=True)
+        if submitted:
+            clean_name = name_input.strip()
+            clean_email = email_input.strip()
+            if not clean_name:
+                st.warning("請輸入姓名再開始！")
+            elif clean_email and not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", clean_email):
+                st.warning("Email 格式看起來不正確，請確認後再試。")
+            else:
+                st.session_state.uname = clean_name
+                st.session_state.uemail = clean_email
+                st.session_state.start_time = time.monotonic()
+                st.session_state.duration_sec = None
+                st.rerun()
 
 elif st.session_state.step < len(questions):
     # --- 視覺優化：階段提示 ---
@@ -570,57 +1828,49 @@ elif st.session_state.step < len(questions):
         st.markdown("### 🏔️ Part 4: 生活與價值觀")
         
     # 進度條優化
-    st.progress(st.session_state.step / total_q, text=f"進度：{q_step}/{total_q}")
+    st.progress(q_step / total_q, text=f"進度：{q_step}/{total_q}（點選選項自動下一題）")
 
     q_data = questions[st.session_state.step]
     
-    # --- 視覺優化：題目卡片 ---
+    # --- 視覺優化：題目卡片（統一 Slate/Blue 風格）---
     st.markdown(f"""
-    <div style="background-color: #262730; padding: 20px; border-radius: 10px; border: 1px solid #4ade80; margin-bottom: 20px;">
-        <h3 style="margin:0; color: #4ade80;">Q{q_data['id']}. {q_data['q']}</h3>
+    <div class="q-container">
+        <h3 style="margin:0; color:#f8fafc;">Q{q_data['id']}. {q_data['q']}</h3>
     </div>
     """, unsafe_allow_html=True)
     
-    # 選項處理
-    opts_map = {k: v for k, v in q_data["opts"].items()} # Label -> Value
-    opts_labels = list(opts_map.keys())
-    
-    # 檢查是否有已存的答案
-    default_idx = None
-    if st.session_state.step in st.session_state.responses:
-        saved_val = st.session_state.responses[st.session_state.step]
-        # 反查 Label
-        for i, label in enumerate(opts_labels):
-            if opts_map[label] == saved_val:
-                default_idx = i
-                break
-    
-    choice = st.radio("選取最符合你的直覺描述：", opts_labels, index=default_idx, key=f"q_{st.session_state.step}")
+    # 點選即跳題選項按鈕
+    q_id = q_data["id"]
+    saved_val = st.session_state.responses.get(q_id)
+    for idx, (label, val) in enumerate(q_data["opts"].items()):
+        btn_type = "primary" if saved_val == val else "secondary"
+        if st.button(label, key=f"opt_{q_id}_{idx}", use_container_width=True, type=btn_type):
+            st.session_state.responses[q_id] = val
+            st.session_state.step += 1
+            st.rerun()
 
-    # 導航按鈕
-    col_prev, col_next = st.columns([1, 1])
-    
-    with col_prev:
-        if st.session_state.step > 0:
-            if st.button("⬅️ 上一題"):
-                if choice:
-                    st.session_state.responses[st.session_state.step] = opts_map[choice]
-                st.session_state.step -= 1
-                st.rerun()
-            
-    with col_next:
-        if st.button("下一題 ➡️"):
-            if choice:
-                st.session_state.responses[st.session_state.step] = opts_map[choice]
-                st.session_state.step += 1
-                st.rerun()
-            else:
-                st.warning("請選擇一個選項！")
+    if st.session_state.step > 0:
+        st.markdown("<br>", unsafe_allow_html=True)
+        if st.button("⬅️ 上一題"):
+            st.session_state.step -= 1
+            st.rerun()
 
 # 7. 結果頁面
 else:
-    st.balloons()
+    if "balloons_shown" not in st.session_state:
+        st.balloons()
+        st.session_state.balloons_shown = True
     scores = calculate_scores()
+    if st.session_state.duration_sec is None:
+        st.session_state.duration_sec = (
+            round(time.monotonic() - st.session_state.start_time, 1)
+            if st.session_state.start_time is not None
+            else 0.0
+        )
+    duration_sec = st.session_state.duration_sec
+    _mins, _secs = divmod(int(round(duration_sec)), 60)
+    duration_text = f"{_mins} 分 {_secs} 秒" if _mins > 0 else f"{_secs} 秒"
+    speed_emoji, speed_label, speed_desc = get_speed_style(duration_sec)
     
     # 計算百分比
     total = sum(scores.values()) if sum(scores.values()) > 0 else 1
@@ -630,35 +1880,54 @@ else:
     s_pct = round((scores["S"] / total) * 100)
     
     # 先判定角色 (提前到 header 前，這樣上方能顯示)
-    sorted_freqs = sorted(scores.items(), key=lambda x: x[1], reverse=True)
-    top1 = sorted_freqs[0][0]
-    top2 = sorted_freqs[1][0]
-    
-    if top1 == "D":
-        final_profile = "創作者 (Creator)" if top2 not in ["B", "S"] else ("明星 (Star)" if top2 == "B" else "技師 (Mechanic)")
-    elif top1 == "B":
-        final_profile = "支持者 (Supporter)" if top2 not in ["D", "T"] else ("明星 (Star)" if top2 == "D" else "媒合者 (Deal Maker)")
-    elif top1 == "T":
-        final_profile = "商人 (Trader)" if top2 not in ["B", "S"] else ("媒合者 (Deal Maker)" if top2 == "B" else "積蓄者 (Accumulator)")
-    else: # Steel
-        final_profile = "地主 (Lord)" if top2 not in ["D", "T"] else ("技師 (Mechanic)" if top2 == "D" else "積蓄者 (Accumulator)")
+    OPPOSITE = {"D": "T", "T": "D", "B": "S", "S": "B"}
+    PRIORITY = {"D": 0, "B": 1, "T": 2, "S": 3}
+
+    sorted_freqs = sorted(scores.items(), key=lambda x: (-x[1], PRIORITY[x[0]]))
+    top1, score1 = sorted_freqs[0]
+    top2, score2 = sorted_freqs[1]
+    is_opposite_tie = (top2 == OPPOSITE[top1] and score2 == score1)
+    # 第二名是對立能量 → 不構成混合型，改取第三名（相鄰能量）當候選
+    if top2 == OPPOSITE[top1]:
+        top2, score2 = sorted_freqs[2]
+
+    c_level, c_badge, c_flags = evaluate_consistency(st.session_state.responses, scores)
+    c_note = f"{c_level}: {'; '.join(c_flags)}" if c_flags else "高"
+
+    is_hybrid = (not is_opposite_tie) and score1 > 0 and (score2 / score1) >= 0.6
+
+    pure_map = {
+        "D": "創作者 (Creator)",
+        "B": "支持者 (Supporter)",
+        "T": "商人 (Trader)",
+        "S": "地主 (Lord)",
+    }
+    hybrid_map = {
+        frozenset(["D", "B"]): "明星 (Star)",
+        frozenset(["B", "T"]): "媒合者 (Deal Maker)",
+        frozenset(["T", "S"]): "積蓄者 (Accumulator)",
+        frozenset(["S", "D"]): "技師 (Mechanic)",
+    }
+    pair = frozenset([top1, top2])
+    final_profile = hybrid_map[pair] if (is_hybrid and pair in hybrid_map) else pure_map[top1]
     
     p_data = profile_details[final_profile]
     profile_short = final_profile.split(' ')[0]  # e.g. "技師"
+    theme_color = p_data["color"]
+    safe_html_name = html.escape(st.session_state.uname)
+    safe_file_name = sanitize_filename(st.session_state.uname)
 
-    # 頂部：姓名 + 主要類別 + 四大能量
+    # 首屏核心結論 + 四大能量
     st.markdown(f"""
-    <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:15px;">
-        <div style="display:flex; align-items:center; gap:12px;">
-            <span style="font-size:1.2em; color:#94a3b8; font-weight:bold;">姓名：</span>
-            <span style="background:#334155; padding:6px 20px; border-radius:4px; font-size:1.2em; color:#60a5fa;">{st.session_state.uname}</span>
+    <div style="background:linear-gradient(135deg, #1e293b 0%, #0f172a 100%); border-left:5px solid {theme_color}; padding:20px 24px; border-radius:12px; margin-bottom:20px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:6px;">
+            <span style="color:#94a3b8; font-size:0.95em;">Hi {safe_html_name}，你的測驗結果是</span>
+            <span style="background:#334155; color:#e2e8f0; padding:4px 12px; border-radius:999px; font-size:0.85em; border:1px solid #475569;">⏱️ {duration_text} · {speed_emoji} {speed_label}</span>
         </div>
-        <div style="display:flex; align-items:center; gap:12px;">
-            <span style="font-size:1.2em; color:#94a3b8; font-weight:bold;">主要類別：</span>
-            <span style="background:#334155; padding:6px 20px; border-radius:4px; font-size:1.2em; color:#60a5fa;">{profile_short}</span>
-        </div>
+        <div style="font-size:2em; font-weight:900; color:{theme_color}; margin-bottom:6px;">{final_profile}</div>
+        <div style="color:#e2e8f0; font-size:1.05em;">{p_data['desc']}</div>
     </div>
-    <div class="result-header">我的天賦原動力圖表</div>
+    <div class="result-header">我的天賦能量圖譜</div>
     <div class="result-stats">
         <div class="stat-item"><span style="color:#fbbf24">發電機：</span> {d_pct}%</div>
         <div class="stat-item"><span style="color:#f87171">火焰：</span> {b_pct}%</div>
@@ -760,174 +2029,44 @@ else:
     )
     st.plotly_chart(fig, use_container_width=True, config={'staticPlot': True})
 
-    # --- 截圖下載按鈕 ---
-    def generate_result_image():
-        """生成包含所有資訊的結果圖片"""
-        fig_img, axes = plt.subplots(2, 1, figsize=(10, 14), 
-                                      gridspec_kw={'height_ratios': [1.8, 8]},
-                                      facecolor='#0f172a')
-        
-        # 上半部：資訊區
-        ax_info = axes[0]
-        ax_info.set_facecolor('#0f172a')
-        ax_info.axis('off')
-        ax_info.set_xlim(0, 10)
-        ax_info.set_ylim(0, 3)
-        
-        # 姓名
-        ax_info.text(0.3, 2.5, '姓名：', fontsize=16, color='#94a3b8',
-                     fontfamily=CN_FONT_NAME, fontweight='bold', va='center')
-        ax_info.add_patch(plt.Rectangle((1.8, 2.25), 3, 0.55, facecolor='#334155', 
-                                         edgecolor='none', transform=ax_info.transData))
-        ax_info.text(2.0, 2.5, st.session_state.uname, fontsize=16, color='#60a5fa',
-                     fontfamily=CN_FONT_NAME, va='center')
-        
-        # 主要類別
-        ax_info.text(0.3, 1.8, '主要類別：', fontsize=16, color='#94a3b8',
-                     fontfamily=CN_FONT_NAME, fontweight='bold', va='center')
-        ax_info.add_patch(plt.Rectangle((2.5, 1.55), 2.5, 0.55, facecolor='#334155',
-                                         edgecolor='none', transform=ax_info.transData))
-        ax_info.text(2.7, 1.8, profile_short, fontsize=16, color='#60a5fa',
-                     fontfamily=CN_FONT_NAME, va='center')
-        
-        # 標題列
-        ax_info.add_patch(plt.Rectangle((0, 0.8), 10, 0.6, facecolor='#1e3a8a',
-                                         edgecolor='none', transform=ax_info.transData))
-        ax_info.text(5, 1.1, '我的天賦原動力圖表', fontsize=20, color='white',
-                     fontfamily=CN_FONT_NAME, fontweight='bold',
-                     ha='center', va='center')
-        
-        # 能量百分比列
-        ax_info.add_patch(plt.Rectangle((0, 0.2), 10, 0.55, facecolor='#1e293b',
-                                         edgecolor='none', transform=ax_info.transData))
-        energy_labels = [
-            (1.2, f'發電機：{d_pct}%', '#fbbf24'),
-            (3.7, f'火焰：{b_pct}%', '#f87171'),
-            (6.2, f'節奏：{t_pct}%', '#a78bfa'),
-            (8.7, f'鋼鐵：{s_pct}%', '#60a5fa'),
-        ]
-        for ex, etxt, ecol in energy_labels:
-            ax_info.text(ex, 0.47, etxt, fontsize=13, color=ecol,
-                         fontfamily=CN_FONT_NAME, fontweight='bold', va='center')
-        
-        # 下半部：雷達圖
-        ax_radar = axes[1]
-        ax_radar.set_facecolor('#0f172a')
-        
-        # 用極座標重繪雷達圖 (八角色)
-        ax_radar.axis('off')
-        radar_ax = fig_img.add_axes([0.1, 0.05, 0.8, 0.6], polar=True, facecolor='#0f172a')
-        radar_ax.set_theta_zero_location('N')   # 0度在上方
-        radar_ax.set_theta_direction(-1)         # 順時針
-        
-        angles = np.linspace(0, 2 * np.pi, 8, endpoint=False).tolist()
-        r_data = [
-            d_pct, (d_pct + b_pct)/2, b_pct, (b_pct + t_pct)/2,
-            t_pct, (t_pct + s_pct)/2, s_pct, (s_pct + d_pct)/2
-        ]
-        angles += angles[:1]
-        r_data += r_data[:1]
-        
-        radar_labels = ['創作者', '明星', '支持者', '媒合者', '商人', '積蓄者', '地主', '技師']
-        
-        max_v = max(r_data) * 1.2 if max(r_data) > 0 else 10
-        
-        # 網格
-        for lvl in [0.2, 0.4, 0.6, 0.8, 1.0]:
-            grid_r = [max_v * lvl] * 9
-            grid_a = angles
-            radar_ax.plot(grid_a, grid_r, '-', color='#94a3b8', linewidth=0.8)
-        
-        # 放射線
-        for a in angles[:-1]:
-            radar_ax.plot([a, a], [0, max_v], '--', color='#94a3b8', linewidth=0.8)
-        
-        # 數據
-        radar_ax.fill(angles, r_data, color='#2563eb', alpha=0.15)
-        radar_ax.plot(angles, r_data, color='#2563eb', linewidth=2.5)
-        radar_ax.scatter(angles[:-1], r_data[:-1], color='#fbbf24', s=60, zorder=5)
-        
-        # 外圍黃色圓點
-        for a in angles[:-1]:
-            radar_ax.scatter([a], [max_v * 1.02], color='#fbbf24', s=50, zorder=5)
-        
-        radar_ax.set_ylim(0, max_v * 1.1)
-        radar_ax.set_xticks(angles[:-1])
-        radar_ax.set_xticklabels(radar_labels, fontsize=12, color='#e2e8f0',
-                                 fontfamily=CN_FONT_NAME, fontweight='bold')
-        radar_ax.set_yticklabels([])
-        radar_ax.spines['polar'].set_visible(False)
-        radar_ax.grid(False)
-        
-        # 四大能量標籤 (順時針: 上=發電機, 右=火焰, 下=節奏, 左=鋼鐵)
-        radar_ax.text(0, max_v * 0.55, '發電機', fontsize=11, color='#fbbf24',
-                      ha='center', va='center', fontfamily=CN_FONT_NAME, fontweight='bold')
-        radar_ax.text(np.pi/2, max_v * 0.55, '火焰', fontsize=11, color='#f87171',
-                      ha='center', va='center', fontfamily=CN_FONT_NAME, fontweight='bold')
-        radar_ax.text(np.pi, max_v * 0.55, '節奏', fontsize=11, color='#a78bfa',
-                      ha='center', va='center', fontfamily=CN_FONT_NAME, fontweight='bold')
-        radar_ax.text(3*np.pi/2, max_v * 0.55, '鋼鐵', fontsize=11, color='#60a5fa',
-                      ha='center', va='center', fontfamily=CN_FONT_NAME, fontweight='bold')
-        # 內傾/外傾
-        radar_ax.text(np.pi * 1.25, max_v * 0.35, '內傾', fontsize=10, color='#94a3b8',
-                      ha='center', va='center', fontfamily=CN_FONT_NAME)
-        radar_ax.text(np.pi * 0.75, max_v * 0.35, '外傾', fontsize=10, color='#94a3b8',
-                      ha='center', va='center', fontfamily=CN_FONT_NAME)
-        
-        plt.subplots_adjust(hspace=0.05)
-        
-        buf = io.BytesIO()
-        fig_img.savefig(buf, format='png', dpi=150, bbox_inches='tight',
-                        facecolor='#0f172a', edgecolor='none')
-        buf.seek(0)
-        plt.close(fig_img)
-        return buf.getvalue()
-    
-    img_bytes = generate_result_image()
-    st.download_button(
-        label="📸 截圖下載",
-        data=img_bytes,
-        file_name=f"天賦原動力_{st.session_state.uname}.png",
-        mime="image/png",
-        type="primary"
-    )
+    img_bytes = generate_result_image(st.session_state.uname, profile_short, d_pct, b_pct, t_pct, s_pct, duration_text, speed_label)
 
 
     # --- 7.5 自動紀錄數據 (僅記錄一次) ---
     if "logged" not in st.session_state:
-        log_results_to_csv(st.session_state.uname, st.session_state.responses, scores, final_profile)
+        _rid = log_results_to_csv(st.session_state.uname, st.session_state.uemail, st.session_state.responses, scores, final_profile, c_note, duration_sec)
         st.session_state.logged = True
+        st.query_params["rid"] = _rid
 
-    # --- 8. 視覺優化：專業天賦報告卡 (Professional Profile Card) ---
+    # --- 8. 視覺優化：專業天賦報告卡 (動態主題色) ---
     st.markdown("---")
     
-    # 找對應的 Icon
-    if "發電機" in p_data["freq"] and "火焰" not in p_data["freq"] and "鋼鐵" not in p_data["freq"]: icon = "💡" # Creator
-    elif "發電機" in p_data["freq"] and "火焰" in p_data["freq"]: icon = "🌟" # Star
-    elif "火焰" in p_data["freq"] and "節奏" not in p_data["freq"]: icon = "🤝" # Supporter
-    elif "火焰" in p_data["freq"] and "節奏" in p_data["freq"]: icon = "🔗" # Deal Maker
-    elif "節奏" in p_data["freq"] and "鋼鐵" not in p_data["freq"]: icon = "📉" # Trader
-    elif "節奏" in p_data["freq"] and "鋼鐵" in p_data["freq"]: icon = "📦" # Accumulator
-    elif "鋼鐵" in p_data["freq"] and "發電機" not in p_data["freq"]: icon = "🏰" # Lord
-    else: icon = "⚙️" # Mechanic
+    if "發電機" in p_data["freq"] and "火焰" not in p_data["freq"] and "鋼鐵" not in p_data["freq"]: icon = "💡"
+    elif "發電機" in p_data["freq"] and "火焰" in p_data["freq"]: icon = "🌟"
+    elif "火焰" in p_data["freq"] and "節奏" not in p_data["freq"]: icon = "🤝"
+    elif "火焰" in p_data["freq"] and "節奏" in p_data["freq"]: icon = "🔗"
+    elif "節奏" in p_data["freq"] and "鋼鐵" not in p_data["freq"]: icon = "📉"
+    elif "節奏" in p_data["freq"] and "鋼鐵" in p_data["freq"]: icon = "📦"
+    elif "鋼鐵" in p_data["freq"] and "發電機" not in p_data["freq"]: icon = "🏰"
+    else: icon = "⚙️"
 
     card_html = f"""
 <div class="report-card">
 <div class="card-left">
-<div class="profile-icon-box">{icon}</div>
-<div class="profile-name-main">{final_profile.split(' ')[0]}</div>
-<div class="info-box-yellow">
-<div><span>能量頻率：</span>{p_data['freq']}</div>
-<div><span>思維傾向：</span>{p_data['thinking']}</div>
-<div><span>行為傾向：</span>{p_data['action']}</div>
+<div class="profile-icon-box" style="border-color:{theme_color};">{icon}</div>
+<div class="profile-name-main" style="color:{theme_color};">{profile_short}</div>
+<div class="info-box-yellow" style="border-color:{theme_color};">
+<div><span style="color:{theme_color};">能量頻率：</span>{p_data['freq']}</div>
+<div><span style="color:{theme_color};">思維傾向：</span>{p_data['thinking']}</div>
+<div><span style="color:{theme_color};">行為傾向：</span>{p_data['action']}</div>
 </div>
 <div class="best-role-title">{p_data['best_role']}</div>
-<div class="dev-area-box">
-<div class="dev-area-label">適合發展：</div>
+<div class="dev-area-box" style="border-color:{theme_color};">
+<div class="dev-area-label" style="color:{theme_color};">適合發展：</div>
 <div class="dev-area-content">{p_data['dev_area']}</div>
 </div>
 </div>
-<div class="card-right">
+<div class="card-right" style="border-color:{theme_color};">
 <div class="content-section">
 <span class="content-label">團隊角色：</span>
 <span class="content-value">{p_data['team_role']}</span>
@@ -954,47 +2093,47 @@ else:
     st.markdown(card_html, unsafe_allow_html=True)
     st.markdown("<br>", unsafe_allow_html=True)
 
+    # --- 8.5 下載圖卡（完整 4 頁 PDF 與致富法則僅限開發者後台取得）---
+    st.download_button(
+        label="📸 下載天賦圖卡 (PNG)",
+        data=img_bytes,
+        file_name=f"天賦能量圖譜_{safe_file_name}.png",
+        mime="image/png",
+        type="primary",
+        use_container_width=True
+    )
+
     # --- 9. 社交分享功能 (Social Share) ---
     st.markdown("### 📤 分享你的天賦結果")
     st.write("點擊右上角複製按鈕，分享給朋友！")
     
     share_text = f"""
-🎯 我的天賦原動力測驗結果：
-我是「{final_profile.split(' ')[0]}」型天才！{icon}
+🎯 我的天賦能量圖譜測驗結果：
+我是「{profile_short}」型！{icon}
+⏱️ 決策風格：{speed_emoji} {speed_label}（{duration_text}）
 
 🌟 我的天賦優勢：
 {p_data['wealth_flow']}
 
-🔥 我的最佳拍檔：
+🔥 我的黃金鐵三角：
 {p_data['triangle']}
 
-👉 快來測測看你的天賦是什麼？
-(填入你的測驗連結)
+👉 快來測測看你的天賦屬性是什麼！
     """
-    st.markdown(f"""
-    <div style="background-color:#1e293b; padding:20px; border-radius:12px; border:1px solid #334155; white-space:pre-wrap; font-size:1rem; color:#e2e8f0; line-height:1.8;">{share_text}</div>
-    """, unsafe_allow_html=True)
+    st.code(share_text.strip(), language=None)
 
-    # --- 9.5 PDF 報告下載 ---
-    # 生成 PDF
-    pdf_bytes = create_pdf(st.session_state.uname, final_profile, p_data, scores)
-    
-    st.download_button(
-        label="📄 下載完整分析報告 (PDF)",
-        data=pdf_bytes,
-        file_name=f"天賦原動力報告_{st.session_state.uname}.pdf",
-        mime="application/pdf",
-        type="primary"
-    )
-
-    # --- 10. 詳細分析 (Detailed Breakdown) ---
+    # --- 10. 詳細分析 (使用者角色排第一個) ---
     st.markdown("---")
     st.subheader("📖 深度角色解析")
     
-    # 使用 Tabs 分頁顯示所有角色
-    tabs = st.tabs([p.split(' ')[0] for p in profile_details.keys()])
+    ordered_profiles = [final_profile] + [p for p in profile_details.keys() if p != final_profile]
+    tab_titles = [
+        f"★ {p.split(' ')[0]}（你的角色）" if p == final_profile else p.split(' ')[0]
+        for p in ordered_profiles
+    ]
+    tabs = st.tabs(tab_titles)
     
-    for i, (p_name, p_tabs) in enumerate(zip(profile_details.keys(), tabs)):
+    for p_name, p_tabs in zip(ordered_profiles, tabs):
         with p_tabs:
             detail_data = profile_details[p_name]
             st.markdown(f"### {p_name}")
@@ -1011,13 +2150,26 @@ else:
                 
             st.info(f"**💡 適合角色**：{detail_data['team_role']}")
             st.markdown(f"**👥 代表人物**：{detail_data['famous']}")
-            st.caption(f"最佳拍檔：{detail_data['triangle']} | 相反屬性：{detail_data['opposite']}")
+            st.caption(f"黃金鐵三角：{detail_data['triangle']} | 相反屬性：{detail_data['opposite']}")
     
     st.markdown("---")
     if st.button("重新測試 🔄"):
         st.session_state.responses = {}
         st.session_state.step = 0
         st.session_state.uname = ""
-        if "logged" in st.session_state:
-            del st.session_state["logged"]
+        st.session_state.uemail = ""
+        st.session_state.start_time = None
+        st.session_state.duration_sec = None
+        st.session_state.pop("logged", None)
+        st.session_state.pop("balloons_shown", None)
+        st.query_params.clear()
         st.rerun()
+
+    dot_color = {"高": "#22c55e", "中": "#eab308", "低": "#ef4444"}.get(c_level, "#64748b")
+    st.markdown(
+        f'<div style="text-align:right; margin-top:16px; font-size:12px; color:#475569;">'
+        f'<span style="display:inline-block; width:7px; height:7px; border-radius:50%; '
+        f'background-color:{dot_color}; margin-right:6px; vertical-align:middle; opacity:0.85;"></span>'
+        f'v2.1</div>',
+        unsafe_allow_html=True,
+    )
