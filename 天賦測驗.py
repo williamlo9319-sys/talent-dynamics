@@ -296,6 +296,56 @@ def records_to_csv_bytes(records: list[dict[str, str]]) -> bytes:
     return buf.getvalue().encode("utf-8-sig")
 
 
+def delete_record(rec: dict[str, str]) -> tuple[bool, str]:
+    """同時從 Google 試算表與本機 results_log.csv 刪除指定紀錄"""
+    target_key = _record_dedup_key(rec)
+    errors: list[str] = []
+
+    # 1. 從 Google 試算表刪除（由下往上刪避免列號位移）
+    ws, gs_err = _open_gsheet_worksheet()
+    if gs_err:
+        errors.append(gs_err)
+    elif ws is not None:
+        try:
+            all_vals = ws.get_all_values()
+            if len(all_vals) >= 2:
+                hdr = [c.strip() for c in all_vals[0]]
+                rows_to_delete: list[int] = []
+                for idx, raw_r in enumerate(all_vals[1:], start=2):
+                    row_dict = {hdr[i]: (raw_r[i] if i < len(raw_r) else "") for i in range(len(hdr)) if hdr[i]}
+                    if _record_dedup_key(row_dict) == target_key:
+                        rows_to_delete.append(idx)
+                for row_num in reversed(rows_to_delete):
+                    ws.delete_rows(row_num)
+                _fetch_gsheet_records_cached.clear()
+        except Exception as e:
+            errors.append(f"雲端刪除失敗：{e}")
+
+    # 2. 從本機 CSV 刪除
+    file_path = "results_log.csv"
+    if os.path.isfile(file_path):
+        try:
+            with open(file_path, "r", encoding="utf-8-sig", newline="") as f:
+                all_csv_rows = list(csv.reader(f))
+            if all_csv_rows:
+                hdr = [c.strip() for c in all_csv_rows[0]]
+                kept_rows: list[list[str]] = [all_csv_rows[0]]
+                for raw_r in all_csv_rows[1:]:
+                    if not any(c.strip() for c in raw_r):
+                        continue
+                    row_dict = {hdr[i]: (raw_r[i] if i < len(raw_r) else "") for i in range(len(hdr)) if hdr[i]}
+                    if _record_dedup_key(row_dict) != target_key:
+                        kept_rows.append(raw_r)
+                with open(file_path, "w", encoding="utf-8-sig", newline="") as f:
+                    csv.writer(f).writerows(kept_rows)
+        except Exception as e:
+            errors.append(f"本機刪除失敗：{e}")
+
+    if errors:
+        return False, "；".join(errors)
+    return True, ""
+
+
 def load_all_records() -> list[dict[str, str]]:
     """合併讀取 Google 試算表（雲端永久資料）與本機 CSV（自動依 RecordID 去重）"""
     merged: list[dict[str, str]] = []
@@ -1679,6 +1729,29 @@ def render_admin_dashboard():
                     use_container_width=True,
                     key=f"adm_png_{sel_idx}",
                 )
+
+        # 刪除測試紀錄（二次確認，同步刪除 Google 試算表與本機 CSV）
+        del_state_key = f"confirm_del_{_record_dedup_key(rec)}"
+        if not st.session_state.get(del_state_key, False):
+            if st.button("🗑️ 刪除此筆測試紀錄", key=f"del_arm_{sel_idx}"):
+                st.session_state[del_state_key] = True
+                st.rerun()
+        else:
+            st.warning(f"⚠️ 確定要永久刪除「**{r_name}**（{rec.get('Timestamp', '')}）」嗎？此動作會同步從 Google 試算表與本機移除，無法復原。")
+            del_c1, del_c2, _ = st.columns([1.2, 1, 3])
+            with del_c1:
+                if st.button("✅ 確認永久刪除", type="primary", use_container_width=True, key=f"del_ok_{sel_idx}"):
+                    ok, del_err = delete_record(rec)
+                    st.session_state.pop(del_state_key, None)
+                    if ok:
+                        st.toast(f"已刪除「{r_name}」的紀錄")
+                        st.rerun()
+                    else:
+                        st.error(f"刪除失敗：{del_err}")
+            with del_c2:
+                if st.button("取消", use_container_width=True, key=f"del_cancel_{sel_idx}"):
+                    st.session_state.pop(del_state_key, None)
+                    st.rerun()
 
         st.markdown("#### 25 題逐題作答明細")
         detail_rows = []
